@@ -16,6 +16,9 @@ Prerequisite: generate the GT Wizard hard-8b10b IP with
   vivado -mode batch -nojournal -nolog -source tools/vivado/gth_usb3_hard8b10b.tcl
 
 Build and load (JTAG, volatile): ./bench/zcu104.py --build --load [--example <name>].
+Bring-up (SerDes-only, no PHY/LTSSM/Core, with GTH debug CSRs):
+  ./bench/zcu104.py --bringup --build --load [--with-analyzer]
+  ./bench/gth_bringup.py --csr-csv build/zcu104_bringup/csr.csv status
 Shared options: bench/usb3_soc.py.
 """
 
@@ -32,6 +35,8 @@ from litex.build.generic_platform import *
 from litex.build.xilinx import XilinxUSPPlatform, VivadoProgrammer
 
 from usb3_pipe import GTHUSB3SerDes
+from usb3_pipe.debug import USB3SerDesDebug
+from usb3_pipe.gth_bringup import GTHBringup, gth_bringup_analyzer_signals
 
 from usb3_soc import USB3BaseSoC, add_usb3_device, usb3_analyzer
 from usb3_soc import usb3_soc_args, usb3_soc_argdict, usb3_soc_build
@@ -103,7 +108,7 @@ def default_gth_ip_xci():
         "gth_usb3_hard8b10b.xci")
 
 class USB3SoC(USB3BaseSoC):
-    def __init__(self, platform, xci=None,
+    def __init__(self, platform, xci=None, bringup=False,
         with_analyzer=False, analyzer_group="link", analyzer_csv="analyzer.csv",
         usb3_kwargs={}, **kwargs):
         sys_clk_freq = int(125e6)
@@ -130,6 +135,28 @@ class USB3SoC(USB3BaseSoC):
             refclk_freq  = 125e6,
             tx_pads      = platform.request("usb3_tx"),
             rx_pads      = platform.request("usb3_rx"))
+        self.usb3_serdes = usb3_serdes
+
+        # Bring-up (SerDes-only) mode -------------------------------------------------------------
+        if bringup:
+            self.submodules.usb3_serdes_debug = USB3SerDesDebug(usb3_serdes, sys_clk_freq)
+            self.submodules.usb3_gth_bringup  = GTHBringup(usb3_serdes, sys_clk_freq)
+            leds = [platform.request("user_led", i) for i in range(3)]
+            self.comb += [
+                leds[0].eq(usb3_serdes.ready),
+                leds[1].eq(usb3_serdes.rx_idle),
+                leds[2].eq(usb3_serdes.rx_errors),
+            ]
+            if with_analyzer:
+                from litescope import LiteScopeAnalyzer
+                self.analyzer = LiteScopeAnalyzer(
+                    gth_bringup_analyzer_signals(self.usb3_gth_bringup, usb3_serdes),
+                    depth        = 4096,
+                    clock_domain = "sys",
+                    register     = True,
+                    csr_csv      = analyzer_csv,
+                )
+            return
 
         # USB3 (PHY, Debug, Core, Leds) ------------------------------------------------------------
         add_usb3_device(self, usb3_serdes,
@@ -146,14 +173,28 @@ def main():
     parser = argparse.ArgumentParser(
         description="USB3-PIPE on the Xilinx ZCU104 board (UltraScale+ GTH hard 8b/10b).")
     parser.add_argument("--xci", default=None, help="Generated GT Wizard hard-8b10b IP XCI path.")
+    parser.add_argument("--bringup", action="store_true",
+        help="SerDes-only bring-up mode (no USB3PHY/LTSSM/Core).")
     # No UART: JTAGBone.
     usb3_soc_args(parser, output_dir="build/zcu104", with_uartbone=False)
     args = parser.parse_args()
+    if args.bringup and args.output_dir == "build/zcu104":
+        args.output_dir = "build/zcu104_bringup"
 
     platform = Platform()
-    soc = USB3SoC(platform,
-        xci  = args.xci,
-        **usb3_soc_argdict(args))
+    if args.bringup:
+        soc = USB3SoC(platform,
+            xci           = args.xci,
+            bringup       = True,
+            with_analyzer = args.with_analyzer,
+            analyzer_csv  = os.path.join(args.output_dir, "analyzer.csv"),
+            with_uartbone = False,
+            with_jtagbone = True,
+        )
+    else:
+        soc = USB3SoC(platform,
+            xci  = args.xci,
+            **usb3_soc_argdict(args))
     usb3_soc_build(parser, args, soc)
 
 if __name__ == "__main__":

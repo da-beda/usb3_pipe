@@ -1,0 +1,363 @@
+#!/usr/bin/env python3
+
+#
+# This file is part of USB3-PIPE project.
+#
+# Copyright (c) 2026 Florent Kermarrec <florent@enjoy-digital.fr>
+# SPDX-License-Identifier: BSD-2-Clause
+
+"""GTH USB3 bring-up client (serdes-only target, through litex_server).
+
+Examples:
+  ./bench/gth_bringup.py --csr-csv build/zcu104_bringup/csr.csv status
+  ./bench/gth_bringup.py --csr-csv build/zcu104_bringup/csr.csv oob-check
+  ./bench/gth_bringup.py --csr-csv build/zcu104_bringup/csr.csv drp-read 0x63
+  ./bench/gth_bringup.py --csr-csv build/zcu104_bringup/csr.csv drp-write 0x63 0x40c0
+  ./bench/gth_bringup.py --csr-csv build/zcu104_bringup/csr.csv drp-rmw 0x17 0x180 0x80
+  ./bench/gth_bringup.py --csr-csv build/zcu104_bringup/csr.csv lfps-on
+  ./bench/gth_bringup.py --csr-csv build/zcu104_bringup/csr.csv loopback near
+  ./bench/gth_bringup.py --csr-csv build/zcu104_bringup/csr.csv prbs-on
+  ./bench/gth_bringup.py --csr-csv build/zcu104_bringup/csr.csv prbs-check --wait 1
+  ./bench/gth_bringup.py --csr-csv build/zcu104_bringup/csr.csv watch --period 0.5
+
+Expected DRP OOB fields (UG576 / GT Wizard reference):
+  0x0063[14]   OOB_PWRUP = 1
+  0x0063[13:5] RXOOB_CFG = 9'h006
+  0x0017[8:7]  OOBDIVCTL = 2'b01
+  0x008A[10]   RXOOB_CLK_CFG = 0 (PMA)
+  0x0005[2:0]  RXELECIDLE_CFG = Wizard default (SIGCFG_4)
+Optional runtime sweep registers: 0x0067, 0x0068, 0x0118, 0x0119.
+"""
+
+import argparse
+import json
+import time
+
+from common import add_remote_args, open_remote # First: repository root on the path.
+
+# Status CSR field map (offset -> name/width), from GTHBringup._status.
+STATUS_FIELDS = [
+    ("serdes_ready",     0, 1),
+    ("cplllock",         1, 1),
+    ("gtpowergood",      2, 1),
+    ("tx_done",          3, 1),
+    ("rx_done",          4, 1),
+    ("tx_active",        5, 1),
+    ("rx_active",        6, 1),
+    ("tx_ready",         7, 1),
+    ("rx_ready",         8, 1),
+    ("rxcdrlock",        9, 1),
+    ("txresetdone",     10, 1),
+    ("rxresetdone",     11, 1),
+    ("rx_elecidle",     12, 1),
+    ("rx_idle",         13, 1),
+    ("rx_errors",       14, 1),
+    ("rx_decode_errors",15, 1),
+    ("rx_polarity",     16, 1),
+]
+
+OOB_DRP_ADDRS = [0x0005, 0x0017, 0x0063, 0x0067, 0x0068, 0x008A, 0x0118, 0x0119]
+
+BRINGUP_CONTROLS = {
+    "tx_idle":     "usb3_gth_bringup_tx_idle",
+    "lfps_tx":     "usb3_gth_bringup_lfps_tx",
+    "rx_cdrhold":  "usb3_gth_bringup_rx_cdrhold",
+    "rx_align":    "usb3_gth_bringup_rx_align",
+    "rx_polarity": "usb3_gth_bringup_rx_polarity",
+    "rx_reset":    "usb3_gth_bringup_rx_reset",
+    "prbs_enable": "usb3_gth_bringup_prbs_enable",
+}
+
+SERDES_DEBUG_CONTROLS = {
+    "loopback":     "usb3_serdes_debug_loopback",
+    "tx_inhibit":   "usb3_serdes_debug_tx_inhibit",
+    "tx_polarity":  "usb3_serdes_debug_tx_polarity",
+    "drp_sel":      "usb3_serdes_debug_drp_sel",
+}
+
+COUNTER_FIELDS = {
+    "rx_elecidle_cycles": "usb3_gth_bringup_rx_elecidle_cycles",
+    "rx_elecidle_edges":  "usb3_gth_bringup_rx_elecidle_edges",
+    "rx_idle_cycles":     "usb3_gth_bringup_rx_idle_cycles",
+    "rx_idle_edges":      "usb3_gth_bringup_rx_idle_edges",
+    "rx_error_cycles":    "usb3_gth_bringup_rx_error_cycles",
+}
+
+RX_ERROR_FIELDS = {
+    "symbols":         "usb3_serdes_debug_rx_errors_symbols_count",
+    "decoder_invalid": "usb3_serdes_debug_rx_errors_decoder_invalid_count",
+    "code_invalid":    "usb3_serdes_debug_rx_errors_code_invalid_count",
+    "disparity":       "usb3_serdes_debug_rx_errors_disparity_count",
+    "bursts":          "usb3_serdes_debug_rx_errors_bursts_count",
+    "max_good_run":    "usb3_serdes_debug_rx_errors_max_good_run",
+}
+
+PRBS_FIELDS = {
+    "tx_words":  "usb3_gth_bringup_prbs_tx_words",
+    "rx_words":  "usb3_gth_bringup_prbs_rx_words",
+    "rx_packets": "usb3_gth_bringup_prbs_rx_packets",
+    "rx_errors": "usb3_gth_bringup_prbs_rx_errors",
+}
+
+# Client -------------------------------------------------------------------------------------------
+
+class GTHBringupClient:
+    def __init__(self, bus):
+        self.bus = bus
+
+    def read(self, name):
+        return getattr(self.bus.regs, name).read()
+
+    def write(self, name, value):
+        getattr(self.bus.regs, name).write(value)
+
+    def set_control(self, name, value):
+        regs = {}
+        regs.update(BRINGUP_CONTROLS)
+        regs.update(SERDES_DEBUG_CONTROLS)
+        if name not in regs:
+            raise KeyError(f"Unknown control: {name} (known: {', '.join(sorted(regs))})")
+        self.write(regs[name], int(value) & 0xffffffff)
+
+    def counter(self, name):
+        return self.read(COUNTER_FIELDS[name])
+
+    def status(self):
+        value = self.read("usb3_gth_bringup_status")
+        status = {name: (value >> offset) & ((1 << width) - 1)
+            for name, offset, width in STATUS_FIELDS}
+        status["rxbufstatus"] = self.read("usb3_gth_bringup_rxbufstatus")
+        counters = {name: self.counter(name) for name in COUNTER_FIELDS}
+        rx_errors = {name: self.read(reg) for name, reg in RX_ERROR_FIELDS.items()}
+        prbs = {name: self.read(reg) for name, reg in PRBS_FIELDS.items()}
+        tx_freq = self.read("usb3_serdes_debug_tx_freq_value")
+        rx_freq = self.read("usb3_serdes_debug_rx_freq_value")
+        freq = {
+            "tx_hz": tx_freq,
+            "rx_hz": rx_freq,
+            "rx_tx_ppm": round(1e6*(rx_freq/max(tx_freq, 1) - 1)) if tx_freq else None,
+        }
+        return {
+            "status": status,
+            "rxbufstatus": status.pop("rxbufstatus"),
+            "counters": counters,
+            "rx_errors": rx_errors,
+            "prbs": prbs,
+            "freq": freq,
+        }
+
+    def clear(self):
+        self.write("usb3_gth_bringup_clear", 1)
+        if hasattr(self.bus.regs, "usb3_serdes_debug_rx_errors_clear"):
+            self.write("usb3_serdes_debug_rx_errors_clear", 1)
+
+    def drp_read(self, addr, timeout=2.0):
+        # DRPControl: start resets the FSM, poll done, read do.
+        self.write("usb3_serdes_debug_drp_sel", 1)
+        self.write("usb3_serdes_debug_drp_we", 0)
+        self.write("usb3_serdes_debug_drp_addr", addr & 0x3ff)
+        self.write("usb3_serdes_debug_drp_di", 0)
+        self.write("usb3_serdes_debug_drp_start", 1)
+        deadline = time.time() + timeout
+        while not self.read("usb3_serdes_debug_drp_done"):
+            if time.time() > deadline:
+                raise TimeoutError(f"DRP read 0x{addr:03x} timeout")
+            time.sleep(0.001)
+        return self.read("usb3_serdes_debug_drp_do") & 0xffff
+
+    def drp_write(self, addr, value, timeout=2.0):
+        self.write("usb3_serdes_debug_drp_sel", 1)
+        self.write("usb3_serdes_debug_drp_we", 1)
+        self.write("usb3_serdes_debug_drp_addr", addr & 0x3ff)
+        self.write("usb3_serdes_debug_drp_di", value & 0xffff)
+        self.write("usb3_serdes_debug_drp_start", 1)
+        deadline = time.time() + timeout
+        while not self.read("usb3_serdes_debug_drp_done"):
+            if time.time() > deadline:
+                raise TimeoutError(f"DRP write 0x{addr:03x} timeout")
+            time.sleep(0.001)
+        return self.read("usb3_serdes_debug_drp_do") & 0xffff
+
+def oob_decode(regs):
+    """Decode the DRP OOB/electrical-idle registers, with expected-value checks."""
+    v63 = regs[0x0063]
+    v17 = regs[0x0017]
+    v8a = regs[0x008A]
+    v05 = regs[0x0005]
+    checks = [
+        ("OOB_PWRUP (0x0063[14]) = 1", bool(v63 & (1 << 14))),
+        ("RXOOB_CFG (0x0063[13:5]) = 0x006", ((v63 >> 5) & 0x1ff) == 0x006),
+        ("OOBDIVCTL (0x0017[8:7]) = 0b01", ((v17 >> 7) & 0x3) == 0b01),
+        ("RXOOB_CLK_CFG (0x008A[10]) = 0 (PMA)", ((v8a >> 10) & 1) == 0),
+    ]
+    decoded = {
+        "0x0063": {
+            "raw": f"0x{v63:04x}",
+            "OOB_PWRUP": (v63 >> 14) & 1,
+            "RXOOB_CFG": f"0x{(v63 >> 5) & 0x1ff:03x}",
+            "reserved_15": (v63 >> 15) & 1,
+            "rxout_div_2_0": v63 & 0x7,
+        },
+        "0x0017": {
+            "raw": f"0x{v17:04x}",
+            "OOBDIVCTL": (v17 >> 7) & 0x3,
+        },
+        "0x008A": {
+            "raw": f"0x{v8a:04x}",
+            "RXOOB_CLK_CFG": (v8a >> 10) & 1,
+        },
+        "0x0005": {
+            "raw": f"0x{v05:04x}",
+            "RXELECIDLE_CFG_2_0": v05 & 0x7,
+            "note": "Wizard default is SIGCFG_4 (expected runtime readback; no fixed numeric assumption).",
+        },
+        "0x0067": {"raw": f"0x{regs[0x0067]:04x}"},
+        "0x0068": {"raw": f"0x{regs[0x0068]:04x}"},
+        "0x0118": {"raw": f"0x{regs[0x0118]:04x}"},
+        "0x0119": {"raw": f"0x{regs[0x0119]:04x}"},
+        "checks": [{"check": c, "pass": bool(ok)} for c, ok in checks],
+        "pass": all(ok for _, ok in checks),
+    }
+    return decoded
+
+def gth_oob_check(client):
+    regs = {addr: client.drp_read(addr) for addr in OOB_DRP_ADDRS}
+    return oob_decode(regs)
+
+# Main ---------------------------------------------------------------------------------------------
+
+def main():
+    parser = argparse.ArgumentParser(description="GTH USB3 bring-up client.")
+    add_remote_args(parser, csr_csv="build/zcu104_bringup/csr.csv")
+    parser.add_argument("--period", default=0.5, type=float, help="Watch polling period (s).")
+    parser.add_argument("--count",  default=1,   type=int, help="Watch iterations (0: infinite).")
+    parser.add_argument("--wait",   default=1.0, type=float, help="Wait time (s) after prbs-on/reset.")
+    parser.add_argument("--ms",     default=1.0, type=float, help="RX reset pulse time (ms).")
+    parser.add_argument("--json",   action="store_true", help="JSON output (for commands with text).")
+    parser.add_argument("commands", nargs="+", help=(
+        "Commands: status, watch, clear, get <name>, set <name> <value>, lfps-on, lfps-off, "
+        "loopback <off|near|N>, prbs-on, prbs-off, prbs-check, rx-reset, rx-cdrhold <0|1>, "
+        "drp-read <addr>, drp-write <addr> <value>, drp-rmw <addr> <mask> <value>, "
+        "oob-check, drp-dump [path]"))
+    args = parser.parse_args()
+
+    bus = open_remote(args)
+    client = GTHBringupClient(bus)
+
+    def print_status():
+        print(json.dumps(client.status(), indent=1))
+
+    try:
+        cmds = args.commands
+        i = 0
+        while i < len(cmds):
+            cmd = cmds[i]
+            i += 1
+            if cmd == "status":
+                print_status()
+            elif cmd == "watch":
+                last = None
+                n = 0
+                try:
+                    while True:
+                        s = client.status()
+                        key = {k: v for k, v in s.items() if k != "time"}
+                        if key != last:
+                            print(json.dumps(s), flush=True)
+                            last = key
+                        n += 1
+                        if args.count and n >= args.count:
+                            break
+                        time.sleep(args.period)
+                except KeyboardInterrupt:
+                    pass
+            elif cmd == "clear":
+                client.clear()
+                print_status()
+            elif cmd == "get":
+                name = cmds[i]; i += 1
+                print(json.dumps({name: client.read(name)}))
+            elif cmd == "set":
+                name = cmds[i]; value = int(cmds[i + 1], 0); i += 2
+                client.set_control(name, value)
+                print(f"{name} = {value}")
+            elif cmd == "lfps-on":
+                client.set_control("tx_idle", 1)
+                client.set_control("lfps_tx", 1)
+                print_status()
+            elif cmd == "lfps-off":
+                client.set_control("lfps_tx", 0)
+                client.set_control("tx_idle", 1)
+                print_status()
+            elif cmd == "loopback":
+                arg = cmds[i]; i += 1
+                names = {"off": 0, "near": 0b010, "near-pma": 0b010, "near-pcs": 0b001}
+                value = names.get(arg.lower(), None)
+                if value is None:
+                    value = int(arg, 0)
+                client.set_control("loopback", value)
+                print(f"loopback = {value} (0b{value:03b})")
+            elif cmd == "prbs-on":
+                client.set_control("prbs_enable", 1)
+                time.sleep(args.wait)
+                print(json.dumps(client.status()["prbs"]))
+            elif cmd == "prbs-off":
+                client.set_control("prbs_enable", 0)
+                print(json.dumps(client.status()["prbs"]))
+            elif cmd == "prbs-check":
+                time.sleep(args.wait)
+                print(json.dumps(client.status()["prbs"]))
+            elif cmd == "rx-reset":
+                client.set_control("rx_reset", 1)
+                time.sleep(args.ms/1000.0)
+                client.set_control("rx_reset", 0)
+                time.sleep(args.wait)
+                print_status()
+            elif cmd == "rx-cdrhold":
+                arg = cmds[i]; i += 1
+                client.set_control("rx_cdrhold", int(arg, 0))
+                print(f"rx_cdrhold = {arg}")
+            elif cmd == "drp-read":
+                addr = int(cmds[i], 0); i += 1
+                value = client.drp_read(addr)
+                print(f"0x{addr:03x}: 0x{value:04x}")
+            elif cmd == "drp-write":
+                addr = int(cmds[i], 0); value = int(cmds[i + 1], 0); i += 2
+                client.drp_write(addr, value)
+                readback = client.drp_read(addr)
+                print(f"0x{addr:03x}: wrote 0x{value & 0xffff:04x}, readback 0x{readback:04x}")
+            elif cmd == "drp-rmw":
+                addr = int(cmds[i], 0)
+                mask = int(cmds[i + 1], 0)
+                value = int(cmds[i + 2], 0)
+                i += 3
+                old = client.drp_read(addr)
+                new = (old & ~mask) | (value & mask)
+                client.drp_write(addr, new)
+                readback = client.drp_read(addr)
+                print(f"0x{addr:03x}: 0x{old:04x} -> 0x{new:04x}, readback 0x{readback:04x}")
+                if readback != (new & 0xffff):
+                    raise SystemExit(f"DRP RMW readback mismatch: expected 0x{new & 0xffff:04x}")
+            elif cmd == "oob-check":
+                result = gth_oob_check(client)
+                print(json.dumps(result, indent=1))
+                if not result["pass"]:
+                    raise SystemExit(1)
+            elif cmd == "drp-dump":
+                if i < len(cmds) and not cmds[i].startswith("drp-"):
+                    path = cmds[i]; i += 1
+                else:
+                    path = None
+                dump = {f"0x{a:03x}": client.drp_read(a) for a in range(0x000, 0x100)}
+                if path:
+                    json.dump(dump, open(path, "w"), indent=1)
+                    print(f"DRP dump written to {path}")
+                else:
+                    print(json.dumps(dump, indent=1))
+            else:
+                raise SystemExit(f"Unknown command: {cmd}")
+    finally:
+        bus.close()
+
+if __name__ == "__main__":
+    main()

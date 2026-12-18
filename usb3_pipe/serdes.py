@@ -941,7 +941,20 @@ class GTH4Hard8b10b(LiteXModule):
         self.rx_polarity = Signal()
         self.tx_produce_pattern = Signal()
         self.tx_pattern = Signal(40)
+        self.rx_cdrhold  = Signal()
         self.decoders = [GTHHard8b10bDecoder(f"gth_decoder{i}") for i in range(4)]
+
+        # Status outputs for bring-up/debug (raw IP outputs; synchronize before sys use).
+        self.cplllock     = Signal()
+        self.gtpowergood  = Signal()
+        self.tx_done      = Signal()
+        self.rx_done      = Signal()
+        self.tx_active    = Signal()
+        self.rx_active    = Signal()
+        self.rx_bufstatus = Signal(3)
+        self.rx_cdrlock   = Signal()
+        self.rx_resetdone = Signal()
+        self.tx_resetdone = Signal()
 
         # DRP interface (DRPControl/USB3SerDesDebug; internal IP arbiter handles CPLL calibration).
         self.drp     = DRPInterface(address_width=10)
@@ -953,12 +966,6 @@ class GTH4Hard8b10b(LiteXModule):
         # IP clocks/reset/status.
         tx_usrclk2  = Signal()
         rx_usrclk2  = Signal()
-        tx_active   = Signal()
-        rx_active   = Signal()
-        tx_done_raw = Signal()
-        rx_done_raw = Signal()
-        gtpowergood = Signal()
-        cplllock    = Signal()
 
         reset_all      = Signal()
         reset_rx_dp    = Signal()
@@ -970,9 +977,9 @@ class GTH4Hard8b10b(LiteXModule):
         self.comb += [
             reset_all.eq(~self.tx_enable),
             reset_rx_dp.eq(~self.rx_enable),
-            userclk_reset.eq(~gtpowergood),
-            tx_ready_i.eq(tx_done_raw & tx_active),
-            rx_ready_i.eq(rx_done_raw & rx_active),
+            userclk_reset.eq(~self.gtpowergood),
+            tx_ready_i.eq(self.tx_done & self.tx_active),
+            rx_ready_i.eq(self.rx_done & self.rx_active),
         ]
         self.specials += [
             MultiReg(tx_ready_i, tx_ready_sys),
@@ -1030,16 +1037,16 @@ class GTH4Hard8b10b(LiteXModule):
             i_gtwiz_userclk_rx_reset_in       = userclk_reset,
             o_gtwiz_userclk_tx_usrclk2_out    = tx_usrclk2,
             o_gtwiz_userclk_rx_usrclk2_out    = rx_usrclk2,
-            o_gtwiz_userclk_tx_active_out     = tx_active,
-            o_gtwiz_userclk_rx_active_out     = rx_active,
+            o_gtwiz_userclk_tx_active_out     = self.tx_active,
+            o_gtwiz_userclk_rx_active_out     = self.rx_active,
             i_gtwiz_reset_clk_freerun_in      = sys_clk,
             i_gtwiz_reset_all_in              = reset_all,
             i_gtwiz_reset_tx_pll_and_datapath_in = 0,
             i_gtwiz_reset_tx_datapath_in      = 0,
             i_gtwiz_reset_rx_pll_and_datapath_in = 0,
             i_gtwiz_reset_rx_datapath_in      = reset_rx_dp,
-            o_gtwiz_reset_tx_done_out         = tx_done_raw,
-            o_gtwiz_reset_rx_done_out         = rx_done_raw,
+            o_gtwiz_reset_tx_done_out         = self.tx_done,
+            o_gtwiz_reset_rx_done_out         = self.rx_done,
             # User data. 8b10b hard encoder/decoder enabled.
             i_gtwiz_userdata_tx_in            = txdata,
             o_gtwiz_userdata_rx_out           = rx_userdata,
@@ -1060,7 +1067,7 @@ class GTH4Hard8b10b(LiteXModule):
             # Control.
             i_loopback_in                     = self.loopback,
             i_rx8b10ben_in                    = 1,
-            i_rxcdrhold_in                    = 0,
+            i_rxcdrhold_in                    = self.rx_cdrhold,
             i_rxcommadeten_in                 = 1,
             i_rxelecidlemode_in               = 0b00,
             i_rxmcommaalignen_in              = self.rx_align,
@@ -1084,13 +1091,17 @@ class GTH4Hard8b10b(LiteXModule):
             i_txpostcursor_in                 = 0,
             i_txprecursor_in                  = 0,
             # Status / receive controls.
-            o_cplllock_out                    = cplllock,
-            o_gtpowergood_out                 = gtpowergood,
+            o_cplllock_out                    = self.cplllock,
+            o_gtpowergood_out                 = self.gtpowergood,
+            o_rxbufstatus_out                 = self.rx_bufstatus,
+            o_rxcdrlock_out                   = self.rx_cdrlock,
             o_rxctrl0_out                     = rxctrl0,
             o_rxctrl1_out                     = rxctrl1,
             o_rxctrl2_out                     = rxctrl2,
             o_rxctrl3_out                     = rxctrl3,
             o_rxelecidle_out                  = self.rx_idle,
+            o_rxresetdone_out                 = self.rx_resetdone,
+            o_txresetdone_out                 = self.tx_resetdone,
         )
 
     def add_stream_endpoints(self):

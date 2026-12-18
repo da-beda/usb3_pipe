@@ -18,6 +18,7 @@ from usb3_pipe.common   import K
 from usb3_pipe.datapath import RXErrorSubstitution
 from usb3_pipe        import GTHUSB3SerDes, USB3PHY
 from usb3_pipe.debug  import USB3PHYDebug, USB3SerDesDebug
+from usb3_pipe.gth_bringup import GTHBringup
 
 # Helpers ------------------------------------------------------------------------------------------
 
@@ -65,7 +66,7 @@ class TestGTHUSB3SerDes(unittest.TestCase):
         self.assertEqual(_input(ip, "txpdelecidlemode_in").value, 1)
         self.assertEqual(_input(ip, "txdiffctrl_in").value, 0b11000)
         self.assertEqual(_input(ip, "txdetectrx_in").value, 0)
-        self.assertEqual(_input(ip, "rxcdrhold_in").value, 0)
+        self.assertIsInstance(_input(ip, "rxcdrhold_in"), Signal)
         self.assertIsInstance(_input(ip, "gtrefclk0_in"), Signal)
 
         # Hard decoder status is predecoded: no fabric RX8b10bChecker.
@@ -111,6 +112,28 @@ class TestGTHUSB3SerDes(unittest.TestCase):
         top = Top()
         fragment = top.get_fragment()
         _instance(fragment, "gth_usb3_hard8b10b")
+
+    def test_bringup_elaboration(self):
+        class BringupTop(LiteXModule):
+            def __init__(self):
+                platform = XilinxUSPPlatform("xczu7ev-ffvc1156-2-e", io=[])
+                self.cd_sys = ClockDomain()
+                self.sys_clk = Signal()
+                self.comb += self.cd_sys.clk.eq(self.sys_clk)
+                self.submodules.serdes = GTHUSB3SerDes(platform,
+                    sys_clk      = self.sys_clk,
+                    sys_clk_freq = 125e6,
+                    refclk_pads  = _pads("p", "n"),
+                    refclk_freq  = 125e6,
+                    tx_pads      = _pads("p", "n"),
+                    rx_pads      = _pads("p", "n"))
+                self.submodules.bringup = GTHBringup(self.serdes, 125e6)
+                self.submodules.debug = USB3SerDesDebug(self.serdes, 125e6)
+        top = BringupTop()
+        fragment = top.get_fragment()
+        _instance(fragment, "gth_usb3_hard8b10b")
+        self.assertIsInstance(top.serdes.gth.rx_bufstatus, Signal)
+        self.assertIsInstance(top.serdes.gth.rx_cdrhold, Signal)
 
 # Predecoded RX error substitution -----------------------------------------------------------------
 
