@@ -12,10 +12,13 @@ LFPS (TX pattern/electrical idle, filtered RX electrical idle, RX decode errors)
 
 from migen import *
 from migen.genlib.cdc import PulseSynchronizer, MultiReg
+from migen.genlib.resetsync import AsyncResetSynchronizer
 
 from litex.gen import *
 
 from litex.soc.interconnect import stream
+
+from liteiclink.serdes.common import DRPInterface, DRPMux
 
 from usb3_pipe.common   import Buffer
 from usb3_pipe.datapath import RXErrorSubstitution, RXErrorMonitor, RXIdleFilter
@@ -894,6 +897,230 @@ class GW5USB3SerDes(USB3SerDes):
             gtr12.tx_raw_enable.eq(lfps_tx | self.gen2_tx_enable),
             gtr12.tx_raw.eq(Mux(lfps_tx, lfps_word, self.gen2_tx_data if raw_width == 80 else 0)),
         ]
+
+# Xilinx UltraScale+ GTH USB3 Serializer/Deserializer (GT Wizard hard 8b/10b IP) ---------------------
+
+GTH_HARD8B10B_IP_NAME = "gth_usb3_hard8b10b"
+
+class GTHHard8b10bDecoder:
+    """Pre-decoded hard 8b/10b decoder status flags (RXErrorSubstitution/RXErrorMonitor/debug)."""
+    predecoded = True
+
+    def __init__(self, name):
+        self.invalid         = Signal(name=f"{name}_invalid")
+        self.disparity_error = Signal(name=f"{name}_disparity_error")
+
+class GTH4Hard8b10b(LiteXModule):
+    """GTHE4 wrapper around a generated GT Wizard hard 8b/10b IP.
+
+    IP configuration: 5Gbps, 125MHz CPLL reference, 32-bit user / 40-bit internal hard 8b/10b,
+    125MHz user clocks, RX elastic buffer, OOB enabled, CPLL calibration/powergood helpers included.
+    The generated IP module name must be `ip_name` and its XCI added to the platform.
+    """
+    def __init__(self, sys_clk, sys_clk_freq, refclk, tx_pads, rx_pads,
+        ip_name = GTH_HARD8B10B_IP_NAME):
+        assert sys_clk_freq == 125e6
+
+        # SerDes interface (USB3SerDes.add_xcvr_datapath).
+        self.sink   = stream.Endpoint([("data", 32), ("ctrl", 4)])
+        self.source = stream.Endpoint([("data", 32), ("ctrl", 4)])
+        self.cd_tx  = ClockDomain()
+        self.cd_rx  = ClockDomain()
+        self.tx_clk_freq = 125e6
+        self.rx_clk_freq = 125e6
+        self.tx_enable  = Signal(reset=1)
+        self.rx_enable  = Signal(reset=1)
+        self.tx_ready   = Signal()
+        self.rx_ready   = Signal()
+        self.rx_align   = Signal(reset=1)
+        self.tx_idle    = Signal()
+        self.rx_idle    = Signal()
+        self.tx_inhibit = Signal()
+        self.loopback   = Signal(3)
+        self.tx_polarity = Signal()
+        self.rx_polarity = Signal()
+        self.tx_produce_pattern = Signal()
+        self.tx_pattern = Signal(40)
+        self.decoders = [GTHHard8b10bDecoder(f"gth_decoder{i}") for i in range(4)]
+
+        # DRP interface (DRPControl/USB3SerDesDebug; internal IP arbiter handles CPLL calibration).
+        self.drp     = DRPInterface(address_width=10)
+        self.drp_mux = DRPMux(address_width=10)
+        self.drp_mux.add_interface(self.drp)
+
+        # # #
+
+        # IP clocks/reset/status.
+        tx_usrclk2  = Signal()
+        rx_usrclk2  = Signal()
+        tx_active   = Signal()
+        rx_active   = Signal()
+        tx_done_raw = Signal()
+        rx_done_raw = Signal()
+        gtpowergood = Signal()
+        cplllock    = Signal()
+
+        reset_all      = Signal()
+        reset_rx_dp    = Signal()
+        userclk_reset  = Signal()
+        tx_ready_i     = Signal()
+        rx_ready_i     = Signal()
+        tx_ready_sys   = Signal()
+        rx_ready_sys   = Signal()
+        self.comb += [
+            reset_all.eq(~self.tx_enable),
+            reset_rx_dp.eq(~self.rx_enable),
+            userclk_reset.eq(~gtpowergood),
+            tx_ready_i.eq(tx_done_raw & tx_active),
+            rx_ready_i.eq(rx_done_raw & rx_active),
+        ]
+        self.specials += [
+            MultiReg(tx_ready_i, tx_ready_sys),
+            MultiReg(rx_ready_i, rx_ready_sys),
+        ]
+        self.comb += [
+            self.tx_ready.eq(tx_ready_sys),
+            self.rx_ready.eq(rx_ready_sys),
+            self.cd_tx.clk.eq(tx_usrclk2),
+            self.cd_rx.clk.eq(rx_usrclk2),
+        ]
+        self.specials += [
+            AsyncResetSynchronizer(self.cd_tx, ~self.tx_ready),
+            AsyncResetSynchronizer(self.cd_rx, ~self.rx_ready),
+        ]
+
+        # TX/RX user data + hard 8b/10b control/K sidebands.
+        rx_userdata = Signal(32)
+        rxctrl0     = Signal(16)
+        rxctrl1     = Signal(16)
+        rxctrl2     = Signal(8)
+        rxctrl3     = Signal(8)
+        txdata      = Signal(32)
+        txctrl0     = Signal(16)
+        txctrl1     = Signal(16)
+        txctrl2     = Signal(8)
+        txbypass    = Signal(8)
+        pat         = self.tx_pattern[0]
+        self.comb += [
+            self.sink.ready.eq(1),
+            self.source.valid.eq(1),
+            self.source.data.eq(rx_userdata),
+            self.source.ctrl.eq(rxctrl0[:4]),
+            # Normal data / LFPS: per-byte 8b10b bypass with all-0/all-1 symbols.
+            txdata.eq(Mux(self.tx_produce_pattern,
+                Replicate(pat, 32), self.sink.data)),
+            txctrl2.eq(Mux(self.tx_produce_pattern,
+                Constant(0, 8), Cat(self.sink.ctrl, Constant(0, 4)))),
+            txctrl0.eq(Mux(self.tx_produce_pattern,
+                Cat(Replicate(pat, 4), Constant(0, 12)), Constant(0, 16))),
+            txctrl1.eq(Mux(self.tx_produce_pattern,
+                Cat(Replicate(pat, 4), Constant(0, 12)), Constant(0, 16))),
+            txbypass.eq(Mux(self.tx_produce_pattern, 0x0f, 0)),
+        ]
+        for i, decoder in enumerate(self.decoders):
+            self.comb += [
+                decoder.invalid.eq(rxctrl3[i]),
+                decoder.disparity_error.eq(rxctrl1[i] & ~rxctrl3[i]),
+            ]
+
+        # Generated GT Wizard hard-8b10b IP.
+        self.specials += Instance(ip_name,
+            # User clocks / reset controller.
+            i_gtwiz_userclk_tx_reset_in       = userclk_reset,
+            i_gtwiz_userclk_rx_reset_in       = userclk_reset,
+            o_gtwiz_userclk_tx_usrclk2_out    = tx_usrclk2,
+            o_gtwiz_userclk_rx_usrclk2_out    = rx_usrclk2,
+            o_gtwiz_userclk_tx_active_out     = tx_active,
+            o_gtwiz_userclk_rx_active_out     = rx_active,
+            i_gtwiz_reset_clk_freerun_in      = sys_clk,
+            i_gtwiz_reset_all_in              = reset_all,
+            i_gtwiz_reset_tx_pll_and_datapath_in = 0,
+            i_gtwiz_reset_tx_datapath_in      = 0,
+            i_gtwiz_reset_rx_pll_and_datapath_in = 0,
+            i_gtwiz_reset_rx_datapath_in      = reset_rx_dp,
+            o_gtwiz_reset_tx_done_out         = tx_done_raw,
+            o_gtwiz_reset_rx_done_out         = rx_done_raw,
+            # User data. 8b10b hard encoder/decoder enabled.
+            i_gtwiz_userdata_tx_in            = txdata,
+            o_gtwiz_userdata_rx_out           = rx_userdata,
+            # DRP.
+            i_drpaddr_in                      = self.drp_mux.addr,
+            i_drpclk_in                       = sys_clk,
+            i_drpdi_in                        = self.drp_mux.di,
+            i_drpen_in                        = self.drp_mux.en,
+            i_drpwe_in                        = self.drp_mux.we,
+            o_drpdo_out                       = self.drp_mux.do,
+            o_drprdy_out                      = self.drp_mux.rdy,
+            # Transceiver pads / reference clock.
+            i_gtrefclk0_in                    = refclk,
+            i_gthrxn_in                       = rx_pads.n,
+            i_gthrxp_in                       = rx_pads.p,
+            o_gthtxn_out                      = tx_pads.n,
+            o_gthtxp_out                      = tx_pads.p,
+            # Control.
+            i_loopback_in                     = self.loopback,
+            i_rx8b10ben_in                    = 1,
+            i_rxcdrhold_in                    = 0,
+            i_rxcommadeten_in                 = 1,
+            i_rxelecidlemode_in               = 0b00,
+            i_rxmcommaalignen_in              = self.rx_align,
+            i_rxoobreset_in                   = 0,
+            i_rxpcommaalignen_in              = self.rx_align,
+            i_rxpd_in                         = 0b00,
+            i_rxpolarity_in                   = self.rx_polarity,
+            i_rxslide_in                      = 0,
+            i_tx8b10bbypass_in                = txbypass,
+            i_tx8b10ben_in                    = 1,
+            i_txctrl0_in                      = txctrl0,
+            i_txctrl1_in                      = txctrl1,
+            i_txctrl2_in                      = txctrl2,
+            i_txdetectrx_in                   = 0,
+            i_txdiffctrl_in                   = 0b11000,
+            i_txelecidle_in                   = self.tx_idle,
+            i_txinhibit_in                    = self.tx_inhibit,
+            i_txpd_in                         = 0b00,
+            i_txpdelecidlemode_in             = 1,
+            i_txpolarity_in                   = self.tx_polarity,
+            i_txpostcursor_in                 = 0,
+            i_txprecursor_in                  = 0,
+            # Status / receive controls.
+            o_cplllock_out                    = cplllock,
+            o_gtpowergood_out                 = gtpowergood,
+            o_rxctrl0_out                     = rxctrl0,
+            o_rxctrl1_out                     = rxctrl1,
+            o_rxctrl2_out                     = rxctrl2,
+            o_rxctrl3_out                     = rxctrl3,
+            o_rxelecidle_out                  = self.rx_idle,
+        )
+
+    def add_stream_endpoints(self):
+        # Sink/source already exist (decoded 32-bit data + 4-bit ctrl), nothing to do.
+        pass
+
+class GTHUSB3SerDes(USB3SerDes):
+    """UltraScale+ GTH USB3 SerDes using a GT Wizard hard 8b/10b IP (32-bit user / 40-bit
+    internal, 125MHz user clocks). The generated IP module `ip_name` must be added to the
+    platform as an IP/XCI and its helper resets/calibration/powergood are handled by the IP.
+    """
+    def __init__(self, platform, sys_clk, sys_clk_freq, refclk_pads, refclk_freq,
+        tx_pads, rx_pads, ip_name=GTH_HARD8B10B_IP_NAME):
+        USB3SerDes.__init__(self)
+        assert sys_clk_freq == 125e6
+        assert refclk_freq == 125e6
+        self.gen2_capable = False
+
+        # # #
+
+        refclk = self.get_refclk(refclk_pads, buffer="IBUFDS_GTE4")
+        gth = GTH4Hard8b10b(sys_clk, sys_clk_freq, refclk, tx_pads, rx_pads, ip_name=ip_name)
+        self.comb += [
+            gth.tx_idle.eq(self.tx_idle),
+            gth.tx_polarity.eq(self.tx_polarity),
+            gth.rx_polarity.eq(self.rx_polarity),
+        ]
+        self.add_xcvr_datapath("gth", gth, data_width=40)
+        self.add_lfps(gth, gth.rx_idle)
+        self.add_timing_constraints(platform, sys_clk, gth)
 
 # Lattice ECP5 USB3 Serializer/Deserializer --------------------------------------------------------
 

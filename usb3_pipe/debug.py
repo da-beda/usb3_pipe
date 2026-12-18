@@ -307,9 +307,9 @@ class USB3RXErrorsDebug(LiteXModule):
     """USB3 RX Errors Debug (CSRs, hardware bring-up).
 
     Counts, in the RX clock domain, the received symbols and the 8b/10b errors per type:
-    - decoder_invalid: LiteX Decoder invalid flags.
-    - code_invalid:    RX8b10bChecker invalid codes.
-    - disparity:       RX8b10bChecker disparity errors.
+    - decoder_invalid: LiteX Decoder invalid flags (or hard decoder invalid flags).
+    - code_invalid:    RX8b10bChecker invalid codes (0 with predecoded hard decoders).
+    - disparity:       RX8b10bChecker (or hard decoder) disparity errors.
     - bursts:          Error bursts (error words following an error-free word).
     - max_good_run:    Longest error-free run (words).
     Counters are synchronized to the sys clock domain (BusSynchronizer) and cleared with `clear`.
@@ -328,11 +328,18 @@ class USB3RXErrorsDebug(LiteXModule):
         sync_rx = getattr(self.sync, clock_domain)
 
         # Counters (rx).
+        if checker is not None:
+            code_invalid = [checker.invalid[i] for i in range(n)]
+            disparity    = [checker.disparity_error[i] for i in range(n)]
+        else:
+            code_invalid = [Constant(0, 1)]*n
+            disparity    = [getattr(decoder, "disparity_error", Constant(0, 1))
+                for decoder in decoders]
         events = {
             "symbols"         : [Constant(1, 1)]*n,
             "decoder_invalid" : [decoder.invalid for decoder in decoders],
-            "code_invalid"    : [checker.invalid[i] for i in range(n)],
-            "disparity"       : [checker.disparity_error[i] for i in range(n)],
+            "code_invalid"    : code_invalid,
+            "disparity"       : disparity,
         }
         # Error bursts / longest error-free run.
         error   = Signal()

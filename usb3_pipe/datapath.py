@@ -350,6 +350,8 @@ class RXErrorSubstitution(LiteXModule):
     with_disparity=False: decode errors only (no running disparity tracking: shorter RX paths on
     slow fabrics, corrupted packets still detected by the Link Layer CRCs). rom_style: RX8b10bChecker
     code lookups ROM style.
+    Predecoded decoders (transceiver hard 8b/10b, decoders with predecoded=True and invalid /
+    disparity_error flags): no fabric checker is instantiated.
     """
     def __init__(self, serdes, clock_domain, with_disparity=True, rom_style="distributed"):
         n = len(serdes.decoders)
@@ -359,14 +361,20 @@ class RXErrorSubstitution(LiteXModule):
         # # #
 
         self.comb += self.sink.connect(self.source)
-        checker = RX8b10bChecker(serdes.decoders, rom_style=rom_style)
-        if clock_domain != "sys":
-            checker = ClockDomainsRenamer(clock_domain)(checker)
-        self.checker = checker
-        for i in range(len(serdes.decoders)):
-            error = serdes.decoders[i].invalid | checker.invalid[i]
-            if with_disparity:
-                error = error | checker.disparity_error[i]
+        predecoded = all(getattr(decoder, "predecoded", False) for decoder in serdes.decoders)
+        if predecoded:
+            self.checker = None
+            invalid   = [decoder.invalid for decoder in serdes.decoders]
+            disparity = [decoder.disparity_error for decoder in serdes.decoders]
+        else:
+            checker = RX8b10bChecker(serdes.decoders, rom_style=rom_style)
+            if clock_domain != "sys":
+                checker = ClockDomainsRenamer(clock_domain)(checker)
+            self.checker = checker
+            invalid   = [serdes.decoders[i].invalid | checker.invalid[i] for i in range(n)]
+            disparity = [checker.disparity_error[i] for i in range(n)]
+        for i in range(n):
+            error = invalid[i] | disparity[i] if with_disparity else invalid[i]
             self.comb += [
                 If(error,
                     self.source.ctrl[i].eq(1),
