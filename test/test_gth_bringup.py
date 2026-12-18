@@ -1,0 +1,177 @@
+#
+# This file is part of USB3-PIPE project.
+#
+# Copyright (c) 2026 Florent Kermarrec <florent@enjoy-digital.fr>
+# SPDX-License-Identifier: BSD-2-Clause
+
+import unittest
+
+from migen import *
+
+from litex.gen import LiteXModule
+from litex.gen.sim import run_simulation
+from litex.soc.interconnect import stream
+
+from usb3_pipe.gth_bringup import GTHBringup
+
+class FakeGTH:
+    def __init__(self):
+        for name in [
+            "cplllock", "gtpowergood", "tx_done", "rx_done", "tx_active", "rx_active",
+            "rx_cdrlock", "rx_resetdone", "tx_resetdone", "rx_idle", "rx_cdrhold",
+            "tx_ready", "rx_ready",
+        ]:
+            setattr(self, name, Signal(name=name))
+        self.rx_bufstatus = Signal(3)
+
+class FakeSerDes(LiteXModule):
+    def __init__(self):
+        self.xcvr_name = "gth"
+        self.gth = FakeGTH()
+        self.sink   = stream.Endpoint([("data", 32), ("ctrl", 4)])
+        self.source = stream.Endpoint([("data", 32), ("ctrl", 4)])
+        for name in [
+            "ready", "rx_idle", "rx_errors", "rx_decode_errors", "rx_polarity",
+            "tx_idle", "tx_lfps", "rx_align", "rx_reset",
+        ]:
+            setattr(self, name, Signal(name=name))
+        self.tx_pattern = Signal(20)
+        # Loopback for the bring-up PRBS test.
+        self.comb += [
+            self.source.valid.eq(self.sink.valid),
+            self.source.data.eq(self.sink.data),
+            self.source.ctrl.eq(self.sink.ctrl),
+            self.sink.ready.eq(self.source.ready),
+        ]
+
+class DUT(LiteXModule):
+    def __init__(self):
+        self.serdes = FakeSerDes()
+        self.submodules.bringup = GTHBringup(self.serdes, 125e6)
+
+class TestGTHBringup(unittest.TestCase):
+    def test_status_controls_counters_and_lfps(self):
+        dut = DUT()
+        serdes = dut.serdes
+        gt     = serdes.gth
+        br     = dut.bringup
+
+        def generator():
+            # Default controls.
+            self.assertEqual((yield serdes.tx_idle), 1)
+            self.assertEqual((yield serdes.rx_align), 1)
+
+            # Status synchronization.
+            yield gt.cplllock.eq(1)
+            yield gt.gtpowergood.eq(1)
+            yield gt.tx_done.eq(1)
+            yield gt.rx_done.eq(1)
+            yield gt.tx_active.eq(1)
+            yield gt.rx_active.eq(1)
+            yield gt.rx_cdrlock.eq(1)
+            yield gt.tx_resetdone.eq(1)
+            yield gt.rx_resetdone.eq(1)
+            yield gt.tx_ready.eq(1)
+            yield gt.rx_ready.eq(1)
+            yield gt.rx_bufstatus.eq(0b101)
+            yield serdes.ready.eq(1)
+            yield br._rx_polarity.storage.eq(1)
+            for _ in range(4):
+                yield
+            for name in [
+                "serdes_ready", "cplllock", "gtpowergood", "tx_done", "rx_done",
+                "tx_active", "rx_active", "tx_ready", "rx_ready", "rxcdrlock",
+                "txresetdone", "rxresetdone", "rx_polarity",
+            ]:
+                self.assertEqual((yield getattr(br._status.fields, name)), 1, name)
+            self.assertEqual((yield br._rxbufstatus.status), 0b101)
+
+            # Counters and clear: raw idle high, filtered idle high, errors high.
+            yield gt.rx_idle.eq(0)
+            yield serdes.rx_idle.eq(0)
+            yield serdes.rx_errors.eq(0)
+            for _ in range(4):
+                yield
+            yield br._clear.re.eq(1)
+            yield
+            yield br._clear.re.eq(0)
+            yield gt.rx_idle.eq(1)
+            yield serdes.rx_idle.eq(1)
+            yield serdes.rx_errors.eq(1)
+            for _ in range(6):
+                yield
+            elec_cycles  = (yield br._rx_elecidle_cycles.status)
+            idle_cycles  = (yield br._rx_idle_cycles.status)
+            error_cycles = (yield br._rx_error_cycles.status)
+            elec_edges   = (yield br._rx_elecidle_edges.status)
+            idle_edges   = (yield br._rx_idle_edges.status)
+            self.assertGreater(elec_cycles, 0)
+            self.assertGreater(idle_cycles, 0)
+            self.assertGreater(error_cycles, 0)
+            self.assertEqual(elec_edges, 1)
+            self.assertEqual(idle_edges, 1)
+            yield br._clear.re.eq(1)
+            yield
+            yield br._clear.re.eq(0)
+            yield
+            self.assertEqual((yield br._rx_elecidle_cycles.status), 0)
+            self.assertEqual((yield br._rx_idle_cycles.status), 0)
+            self.assertEqual((yield br._rx_error_cycles.status), 0)
+
+            # CDR hold select and RX polarity/reset controls.
+            yield br._rx_cdrhold.storage.eq(1)
+            yield br._rx_polarity.storage.eq(1)
+            yield br._rx_reset.storage.eq(1)
+            yield
+            self.assertEqual((yield gt.rx_cdrhold), 1) # raw rx_idle still 1
+            self.assertEqual((yield serdes.rx_polarity), 1)
+            self.assertEqual((yield serdes.rx_reset), 1)
+            yield br._rx_cdrhold.storage.eq(0)
+            yield
+            self.assertEqual((yield gt.rx_cdrhold), 0)
+
+            # Forced LFPS square wave: 3-cycle half-period, pattern all-0/all-1.
+            yield br._tx_idle.storage.eq(1)
+            yield br._lfps_tx.storage.eq(1)
+            yield
+            self.assertEqual((yield serdes.tx_lfps), 1)
+            self.assertEqual((yield serdes.tx_idle), 0)
+            transitions = 0
+            last = (yield serdes.tx_pattern) & 1
+            for _ in range(60):
+                yield
+                pattern = (yield serdes.tx_pattern)
+                self.assertIn(pattern, [0, 0xfffff])
+                bit = pattern & 1
+                if bit != last:
+                    transitions += 1
+                last = bit
+            self.assertIn(transitions, [19, 20])
+
+        run_simulation(dut, [generator()])
+
+    def test_prbs_loopback(self):
+        dut = DUT()
+        br = dut.bringup
+
+        def generator():
+            yield br._prbs_enable.storage.eq(1)
+            for _ in range(800):
+                yield
+            tx_words = yield br._prbs_tx_words.status
+            rx_words = yield br._prbs_rx_words.status
+            packets  = yield br._prbs_rx_packets.status
+            errors   = yield br._prbs_rx_errors.status
+            self.assertGreater(tx_words, 0)
+            self.assertGreater(rx_words, 0)
+            self.assertGreater(packets, 0)
+            self.assertEqual(errors, 0)
+            yield br._prbs_enable.storage.eq(0)
+            yield
+            yield
+            self.assertEqual((yield br._prbs_rx_words.status), 0)
+
+        run_simulation(dut, [generator()])
+
+if __name__ == "__main__":
+    unittest.main()
