@@ -14,6 +14,7 @@ User clocks/sys: 125MHz from the ZCU104 onboard clk125 oscillator.
 
 Prerequisite: generate the GT Wizard hard-8b10b IP with
   vivado -mode batch -nojournal -nolog -source tools/vivado/gth_usb3_hard8b10b.tcl
+(or add --generate-ip to this target when Vivado is on PATH).
 
 Build and load (JTAG, volatile): ./bench/zcu104.py --build --load [--example <name>].
 Bring-up (SerDes-only, no PHY/LTSSM/Core, with GTH debug CSRs):
@@ -24,6 +25,7 @@ Shared options: bench/usb3_soc.py.
 
 import argparse
 import os
+import subprocess
 
 import common # Repository root on the path.
 
@@ -173,6 +175,8 @@ def main():
     parser = argparse.ArgumentParser(
         description="USB3-PIPE on the Xilinx ZCU104 board (UltraScale+ GTH hard 8b/10b).")
     parser.add_argument("--xci", default=None, help="Generated GT Wizard hard-8b10b IP XCI path.")
+    parser.add_argument("--generate-ip", action="store_true",
+        help="(Re)generate the GT Wizard hard-8b10b IP with Vivado before building.")
     parser.add_argument("--bringup", action="store_true",
         help="SerDes-only bring-up mode (no USB3PHY/LTSSM/Core).")
     # No UART: JTAGBone.
@@ -180,6 +184,12 @@ def main():
     args = parser.parse_args()
     if args.bringup and args.output_dir == "build/zcu104":
         args.output_dir = "build/zcu104_bringup"
+
+    if args.generate_ip:
+        root = os.path.normpath(os.path.join(os.path.dirname(__file__), ".."))
+        subprocess.check_call(["vivado", "-mode", "batch", "-nojournal", "-nolog",
+            "-source", os.path.join(root, "tools", "vivado", "gth_usb3_hard8b10b.tcl")],
+            cwd=root)
 
     platform = Platform()
     if args.bringup:
