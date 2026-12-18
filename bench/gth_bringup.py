@@ -59,6 +59,7 @@ STATUS_FIELDS = [
 OOB_DRP_ADDRS = [0x0005, 0x0017, 0x0063, 0x0067, 0x0068, 0x008A, 0x0118, 0x0119]
 
 BRINGUP_CONTROLS = {
+    "com_enable":  "usb3_gth_bringup_com_enable",
     "tx_idle":     "usb3_gth_bringup_tx_idle",
     "lfps_tx":     "usb3_gth_bringup_lfps_tx",
     "rx_cdrhold":  "usb3_gth_bringup_rx_cdrhold",

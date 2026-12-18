@@ -173,5 +173,42 @@ class TestGTHBringup(unittest.TestCase):
 
         run_simulation(dut, [generator()])
 
+    def test_com_pattern_and_rx_history(self):
+        dut = DUT()
+        br = dut.bringup
+        serdes = dut.serdes
+
+        def generator():
+            # COM alignment mode.
+            yield br._com_enable.storage.eq(1)
+            yield
+            yield
+            self.assertEqual((yield serdes.sink.data), 0xbcbcbcbc)
+            self.assertEqual((yield serdes.sink.ctrl), 0xf)
+            self.assertEqual((yield serdes.sink.valid), 1)
+            # Pattern mode and frozen RX history.
+            yield br._com_enable.storage.eq(0)
+            yield br._pattern_enable.storage.eq(1)
+            for _ in range(12):
+                yield
+            yield br._freeze.storage.eq(0)
+            yield
+            yield br._freeze.storage.eq(1)
+            yield
+            data = [(yield br._rx_hist0.status), (yield br._rx_hist1.status),
+                    (yield br._rx_hist2.status), (yield br._rx_hist3.status)]
+            ctrl = (yield br._rx_hist_ctrl.status)
+            expected = {
+                0xfbfbfbfb: 0xf,
+                0x44332211: 0x0,
+                0x88776655: 0x0,
+                0xfdfdfdfd: 0xf,
+            }
+            self.assertEqual(set(data), set(expected))
+            for i, word in enumerate(data):
+                self.assertEqual((ctrl >> (4*i)) & 0xf, expected[word])
+
+        run_simulation(dut, [generator()])
+
 if __name__ == "__main__":
     unittest.main()

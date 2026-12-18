@@ -1112,12 +1112,14 @@ class GTHUSB3SerDes(USB3SerDes):
     """UltraScale+ GTH USB3 SerDes using a GT Wizard hard 8b/10b IP (32-bit user / 40-bit
     internal, 125MHz user clocks). The generated IP module `ip_name` must be added to the
     platform as an IP/XCI and its helper resets/calibration/powergood are handled by the IP.
+    refclk_freq: 125MHz (FMC GBTCLK0_M2C) or 156.25MHz (ZCU104 onboard MGTREFCLK1_226); the
+    generated IP must be configured for the same reference clock frequency.
     """
     def __init__(self, platform, sys_clk, sys_clk_freq, refclk_pads, refclk_freq,
         tx_pads, rx_pads, ip_name=GTH_HARD8B10B_IP_NAME):
         USB3SerDes.__init__(self)
         assert sys_clk_freq == 125e6
-        assert refclk_freq == 125e6
+        assert refclk_freq in (125e6, 156.25e6)
         self.gen2_capable = False
 
         # # #

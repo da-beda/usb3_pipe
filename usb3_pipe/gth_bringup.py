@@ -105,6 +105,20 @@ class GTHBringup(LiteXModule):
         self._prbs_rx_errors = CSRStatus(32,
             description="PRBS errors.")
 
+        # Fixed pattern / RX history capture for hardware bring-up diagnostics.
+        self._com_enable = CSRStorage(1,
+            description="Drive COM (K28.5 x4) alignment words on TX sink.")
+        self._pattern_enable = CSRStorage(1,
+            description="Send fixed 4-word test pattern on TX sink (K27.7/data/data/K29.7).")
+        self._freeze = CSRStorage(1,
+            description="Freeze the last 4 RX words/control capture.")
+        self._rx_hist0 = CSRStatus(32, description="Captured RX word 0 (newest).")
+        self._rx_hist1 = CSRStatus(32, description="Captured RX word 1.")
+        self._rx_hist2 = CSRStatus(32, description="Captured RX word 2.")
+        self._rx_hist3 = CSRStatus(32, description="Captured RX word 3 (oldest).")
+        self._rx_hist_ctrl = CSRStatus(16,
+            description="Captured RX control nibbles (word0 [3:0] .. word3 [15:12]).")
+
         # # #
 
         # Synchronize raw GT statuses into sys.
@@ -214,22 +228,82 @@ class GTHBringup(LiteXModule):
             gt.rx_cdrhold.eq(self._rx_cdrhold.storage & gt.rx_idle),
         ]
 
-        # PRBS packet loopback test.
+        # PRBS packet / fixed pattern loopback test.
         prbs_gen = ResetInserter()(PRBSPacketGenerator(data_width=32))
         prbs_chk = ResetInserter()(PRBSPacketChecker(data_width=32))
         self.submodules += prbs_gen, prbs_chk
         prbs_enable = self._prbs_enable.storage
+        pattern_enable = self._pattern_enable.storage
+        com_enable = self._com_enable.storage
+
+        # Fixed pattern: K27.7 marker, 0x44332211, 0x88776655, K29.7 marker.
+        pattern_idx = Signal(2)
+        pattern_data = Signal(32)
+        pattern_ctrl = Signal(4)
+        self.sync += If(pattern_enable & serdes.sink.ready,
+            pattern_idx.eq(pattern_idx + 1),
+        ).Elif(~pattern_enable,
+            pattern_idx.eq(0),
+        )
+        self.comb += [
+            pattern_data.eq(Array([
+                Constant(0xfbfbfbfb, 32),
+                Constant(0x44332211, 32),
+                Constant(0x88776655, 32),
+                Constant(0xfdfdfdfd, 32),
+            ])[pattern_idx]),
+            pattern_ctrl.eq(Array([
+                Constant(0xf, 4),
+                Constant(0x0, 4),
+                Constant(0x0, 4),
+                Constant(0xf, 4),
+            ])[pattern_idx]),
+        ]
+
+        # RX history capture (last 4 sys-domain RX words).
+        rx_hist_data = [Signal(32, name=f"rx_hist_data{i}") for i in range(4)]
+        rx_hist_ctrl = [Signal(4,  name=f"rx_hist_ctrl{i}") for i in range(4)]
+        self.sync += If(~self._freeze.storage,
+            rx_hist_data[0].eq(serdes.source.data),
+            rx_hist_ctrl[0].eq(serdes.source.ctrl),
+        )
+        for i in range(1, 4):
+            self.sync += If(~self._freeze.storage,
+                rx_hist_data[i].eq(rx_hist_data[i-1]),
+                rx_hist_ctrl[i].eq(rx_hist_ctrl[i-1]),
+            )
+
+        prbs_valid = prbs_gen.source.valid
         self.comb += [
             prbs_gen.reset.eq(~prbs_enable),
             prbs_chk.reset.eq(~prbs_enable),
             prbs_gen.enable.eq(prbs_enable),
             prbs_chk.enable.eq(prbs_enable),
-            prbs_gen.source.connect(serdes.sink),
+            # The GTH wrapper does not gate TX on sink.valid: drive Logical Idle (zeros)
+            # between PRBS packets when the generator has no valid word.
+            serdes.sink.valid.eq(Mux(com_enable, 1,
+                Mux(pattern_enable, 1, Mux(prbs_enable, 1, prbs_valid)))),
+            serdes.sink.data.eq(Mux(com_enable, Constant(0xbcbcbcbc, 32),
+                Mux(pattern_enable, pattern_data,
+                Mux(prbs_valid, prbs_gen.source.data, 0)))),
+            serdes.sink.ctrl.eq(Mux(com_enable, Constant(0xf, 4),
+                Mux(pattern_enable, pattern_ctrl,
+                Mux(prbs_valid, prbs_gen.source.ctrl, 0)))),
+            serdes.sink.first.eq(Mux(com_enable, 0,
+                Mux(pattern_enable, 0, Mux(prbs_valid, prbs_gen.source.first, 0)))),
+            serdes.sink.last.eq(Mux(com_enable, 0,
+                Mux(pattern_enable, 0, Mux(prbs_valid, prbs_gen.source.last, 0)))),
+            prbs_gen.source.ready.eq(serdes.sink.ready & ~pattern_enable & ~com_enable),
             serdes.source.connect(prbs_chk.sink),
             self._prbs_tx_words.status.eq(prbs_gen.words),
             self._prbs_rx_words.status.eq(prbs_chk.words),
             self._prbs_rx_packets.status.eq(prbs_chk.packets),
             self._prbs_rx_errors.status.eq(prbs_chk.errors),
+            self._rx_hist0.status.eq(rx_hist_data[0]),
+            self._rx_hist1.status.eq(rx_hist_data[1]),
+            self._rx_hist2.status.eq(rx_hist_data[2]),
+            self._rx_hist3.status.eq(rx_hist_data[3]),
+            self._rx_hist_ctrl.status.eq(Cat(*rx_hist_ctrl)),
         ]
 
 def gth_bringup_analyzer_signals(bringup, serdes):

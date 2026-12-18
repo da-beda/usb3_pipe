@@ -3,12 +3,23 @@
 # Run from the usb3_pipe repository root in Vivado 2025.2 (or newer if verified):
 #   vivado -mode batch -nojournal -nolog -source tools/vivado/gth_usb3_hard8b10b.tcl
 #
-# Output project/XCI: build/vivado/gth_usb3_hard8b10b_project/
+# Output project/XCI: build/vivado/gth_usb3_hard8b10b_project/ (override with GTH_PROJECT_NAME)
+# Reference clock: 125 MHz (default, FMC GBTCLK0_M2C) or 156.25 MHz (set GTH_REFCLK_FREQ,
+# ZCU104 onboard MGTREFCLK1_226 HDMI_DRU_CLOCK).
 # The target adds the generated XCI with platform.add_ip(...).
 
 set root [file normalize [file join [file dirname [file normalize [info script]]] ../..]]
-set projdir [file join $root build vivado gth_usb3_hard8b10b_project]
+set refclk_freq 125
+if {[info exists ::env(GTH_REFCLK_FREQ)]} {
+    set refclk_freq $::env(GTH_REFCLK_FREQ)
+}
+set projname gth_usb3_hard8b10b_project
+if {[info exists ::env(GTH_PROJECT_NAME)]} {
+    set projname $::env(GTH_PROJECT_NAME)
+}
+set projdir [file join $root build vivado $projname]
 set ipname gth_usb3_hard8b10b
+set clk25_div [expr {int(ceil(double($refclk_freq)/25.0))}]
 file delete -force $projdir
 create_project -force $ipname $projdir -part xczu7ev-ffvc1156-2-e
 
@@ -24,6 +35,11 @@ set optional_ports {drpclk_in drpaddr_in drpdi_in drpen_in drpwe_in drpdo_out dr
   cplllock_out phystatus_out rxstatus_out tx8b10bbypass_in \
   rxcominitdet_out rxcomsasdet_out rxcomwakedet_out}
 
+if {$refclk_freq == 125} {
+    set tx_outclk_source {TXPLLREFCLK_DIV1}
+} else {
+    set tx_outclk_source {TXOUTCLKPCS}
+}
 set cfg [list \
   CONFIG.CHANNEL_ENABLE {X0Y15} \
   CONFIG.GT_DIRECTION {BOTH} \
@@ -40,8 +56,8 @@ set cfg [list \
   CONFIG.ENABLE_OPTIONAL_PORTS $optional_ports \
   CONFIG.TX_LINE_RATE {5} \
   CONFIG.RX_LINE_RATE {5} \
-  CONFIG.TX_REFCLK_FREQUENCY {125} \
-  CONFIG.RX_REFCLK_FREQUENCY {125} \
+  CONFIG.TX_REFCLK_FREQUENCY $refclk_freq \
+  CONFIG.RX_REFCLK_FREQUENCY $refclk_freq \
   CONFIG.TX_PLL_TYPE {CPLL} \
   CONFIG.RX_PLL_TYPE {CPLL} \
   CONFIG.TX_DATA_ENCODING {8B10B} \
@@ -53,7 +69,7 @@ set cfg [list \
   CONFIG.TX_BUFFER_MODE {1} \
   CONFIG.RX_BUFFER_MODE {1} \
   CONFIG.RX_BUFFER_BYPASS_MODE {MULTI} \
-  CONFIG.TX_OUTCLK_SOURCE {TXPLLREFCLK_DIV1} \
+  CONFIG.TX_OUTCLK_SOURCE $tx_outclk_source \
   CONFIG.RX_OUTCLK_SOURCE {RXOUTCLKPMA} \
   CONFIG.RX_PPM_OFFSET {700} \
   CONFIG.RX_SSC_PPM {5000} \
@@ -96,11 +112,16 @@ foreach {label pattern} {
     TX_INT_DATAWIDTH  {.GTHE4_CHANNEL_TX_INT_DATAWIDTH               (1)}
     RX8B10BEN         {.GTHE4_CHANNEL_RX8B10BEN_VAL                  (1'b1)}
     TX8B10BEN         {.GTHE4_CHANNEL_TX8B10BEN_VAL                  (1'b1)}
-    RX_CLK25_DIV      {.GTHE4_CHANNEL_RX_CLK25_DIV                   (5)}
-    TX_CLK25_DIV      {.GTHE4_CHANNEL_TX_CLK25_DIV                   (5)}
     TXDIFFCTRL        {.GTHE4_CHANNEL_TXDIFFCTRL_VAL                 (5'b11000)}
     ALIGN_COMMA_WORD  {.GTHE4_CHANNEL_ALIGN_COMMA_WORD               (1)}
 } {
+    if {![string match "*$pattern*" $text]} {
+        puts "GTH_IP_ATTR_FAILED $label missing: $pattern"
+        exit 1
+    }
+}
+foreach label {RX_CLK25_DIV TX_CLK25_DIV} {
+    set pattern ".GTHE4_CHANNEL_${label}                   ($clk25_div)"
     if {![string match "*$pattern*" $text]} {
         puts "GTH_IP_ATTR_FAILED $label missing: $pattern"
         exit 1

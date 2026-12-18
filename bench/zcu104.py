@@ -9,17 +9,20 @@
 """USB3-PIPE on the Xilinx ZCU104 board (UltraScale+ GTH, Option A2 hard 8b/10b).
 
 FMC LPC J5 DP0 -> USB3 adapter (FMC LPC DP0 lane 3 / GTHE4_CHANNEL_X0Y15, bank 226).
-Reference clock: 125MHz low-jitter oscillator on FMC GBTCLK0_M2C (V8/V7 = MGTREFCLK0_226).
+Reference clock: 125MHz low-jitter oscillator on FMC GBTCLK0_M2C (V8/V7 = MGTREFCLK0_226),
+or with --onboard-refclk the ZCU104 onboard 156.25MHz HDMI_DRU_CLOCK on MGTREFCLK1_226
+(U10/U9), requiring the 156.25MHz IP variant (--generate-ip --onboard-refclk).
 User clocks/sys: 125MHz from the ZCU104 onboard clk125 oscillator.
+PL UART (FT4232H) pins C19/A20: UARTBone by default; --with-jtagbone adds JTAGBone.
 
 Prerequisite: generate the GT Wizard hard-8b10b IP with
   vivado -mode batch -nojournal -nolog -source tools/vivado/gth_usb3_hard8b10b.tcl
 (or add --generate-ip to this target when Vivado is on PATH).
 
-Build and load (JTAG, volatile): ./bench/zcu104.py --build --load [--example <name>].
+Build and load (volatile): ./bench/zcu104.py --build --load [--example <name>].
 Bring-up (SerDes-only, no PHY/LTSSM/Core, with GTH debug CSRs):
-  ./bench/zcu104.py --bringup --build --load [--with-analyzer]
-  ./bench/gth_bringup.py --csr-csv build/zcu104_bringup/csr.csv status
+  ./bench/zcu104.py --bringup --onboard-refclk --build --load [--with-analyzer]
+  ./bench/gth_bringup.py --csr-csv build/zcu104_bringup_onboard/csr.csv status
 Shared options: bench/usb3_soc.py.
 """
 
@@ -69,14 +72,31 @@ _io = [
         Subsignal("p", Pins("P4")),
         Subsignal("n", Pins("P3")),
     ),
+    # PL UART (FT4232H serial port; C19/A20).
+    ("serial", 0,
+        Subsignal("tx", Pins("C19")),
+        Subsignal("rx", Pins("A20")),
+        IOStandard("LVCMOS18"),
+    ),
 ]
 
 class Platform(XilinxUSPPlatform):
     default_clk_name   = "clk125"
     default_clk_period = 1e9/125e6
 
-    def __init__(self, toolchain="vivado"):
-        XilinxUSPPlatform.__init__(self, "xczu7ev-ffvc1156-2-e", _io, toolchain=toolchain)
+    def __init__(self, toolchain="vivado", onboard_refclk=False):
+        self.onboard_refclk = onboard_refclk
+        io = list(_io)
+        if onboard_refclk:
+            # ZCU104 onboard IDT8T49N287 Q0 HDMI_DRU_CLOCK 156.25MHz (MGTREFCLK1_226).
+            io = [
+                ("gth_refclk", 0,
+                    Subsignal("p", Pins("U10")),
+                    Subsignal("n", Pins("U9")),
+                ) if r[0] == "gth_refclk" else r
+                for r in io
+            ]
+        XilinxUSPPlatform.__init__(self, "xczu7ev-ffvc1156-2-e", io, toolchain=toolchain)
 
     def create_programmer(self):
         return VivadoProgrammer()
@@ -84,7 +104,8 @@ class Platform(XilinxUSPPlatform):
     def do_finalize(self, fragment):
         XilinxUSPPlatform.do_finalize(self, fragment)
         self.add_period_constraint(self.lookup_request("clk125", loose=True), 1e9/125e6)
-        self.add_period_constraint(self.lookup_request("gth_refclk", loose=True), 1e9/125e6)
+        refclk_period = 1e9/156.25e6 if self.onboard_refclk else 1e9/125e6
+        self.add_period_constraint(self.lookup_request("gth_refclk", loose=True), refclk_period)
 
 # CRG ----------------------------------------------------------------------------------------------
 
@@ -103,9 +124,13 @@ class _CRG(LiteXModule):
 
 # USB3SoC ------------------------------------------------------------------------------------------
 
-def default_gth_ip_xci():
+def default_gth_ip_xci(onboard_refclk=False):
     root = os.path.normpath(os.path.join(os.path.dirname(__file__), ".."))
-    return os.path.join(root, "build", "vivado", "gth_usb3_hard8b10b_project",
+    if onboard_refclk:
+        project_name = "gth_usb3_hard8b10b_156m25_project"
+    else:
+        project_name = "gth_usb3_hard8b10b_project"
+    return os.path.join(root, "build", "vivado", project_name,
         "gth_usb3_hard8b10b.srcs", "sources_1", "ip", "gth_usb3_hard8b10b",
         "gth_usb3_hard8b10b.xci")
 
@@ -114,9 +139,11 @@ class USB3SoC(USB3BaseSoC):
         with_analyzer=False, analyzer_group="link", analyzer_csv="analyzer.csv",
         usb3_kwargs={}, **kwargs):
         sys_clk_freq = int(125e6)
+        onboard_refclk = getattr(platform, "onboard_refclk", False)
+        refclk_freq = 156.25e6 if onboard_refclk else 125e6
 
         if xci is None:
-            xci = default_gth_ip_xci()
+            xci = default_gth_ip_xci(onboard_refclk)
         if not os.path.exists(xci):
             raise FileNotFoundError(
                 f"GT Wizard IP not found: {xci}\n"
@@ -134,7 +161,7 @@ class USB3SoC(USB3BaseSoC):
             sys_clk      = self.crg.cd_sys.clk,
             sys_clk_freq = sys_clk_freq,
             refclk_pads  = platform.request("gth_refclk"),
-            refclk_freq  = 125e6,
+            refclk_freq  = refclk_freq,
             tx_pads      = platform.request("usb3_tx"),
             rx_pads      = platform.request("usb3_rx"))
         self.usb3_serdes = usb3_serdes
@@ -177,34 +204,41 @@ def main():
     parser.add_argument("--xci", default=None, help="Generated GT Wizard hard-8b10b IP XCI path.")
     parser.add_argument("--generate-ip", action="store_true",
         help="(Re)generate the GT Wizard hard-8b10b IP with Vivado before building.")
+    parser.add_argument("--onboard-refclk", action="store_true",
+        help="Use ZCU104 onboard 156.25MHz MGTREFCLK1_226 (U10/U9) instead of FMC GBTCLK0_M2C.")
     parser.add_argument("--bringup", action="store_true",
         help="SerDes-only bring-up mode (no USB3PHY/LTSSM/Core).")
-    # No UART: JTAGBone.
-    usb3_soc_args(parser, output_dir="build/zcu104", with_uartbone=False)
+    usb3_soc_args(parser, output_dir="build/zcu104", with_uartbone=True)
     args = parser.parse_args()
     if args.bringup and args.output_dir == "build/zcu104":
-        args.output_dir = "build/zcu104_bringup"
+        args.output_dir = ("build/zcu104_bringup_onboard" if args.onboard_refclk
+            else "build/zcu104_bringup")
 
     if args.generate_ip:
         root = os.path.normpath(os.path.join(os.path.dirname(__file__), ".."))
+        env = os.environ.copy()
+        if args.onboard_refclk:
+            env["GTH_REFCLK_FREQ"] = "156.25"
+            env["GTH_PROJECT_NAME"] = "gth_usb3_hard8b10b_156m25_project"
         subprocess.check_call(["vivado", "-mode", "batch", "-nojournal", "-nolog",
             "-source", os.path.join(root, "tools", "vivado", "gth_usb3_hard8b10b.tcl")],
-            cwd=root)
+            cwd=root, env=env)
 
-    platform = Platform()
+    platform = Platform(onboard_refclk=args.onboard_refclk)
+    argdict = usb3_soc_argdict(args)
     if args.bringup:
         soc = USB3SoC(platform,
             xci           = args.xci,
             bringup       = True,
             with_analyzer = args.with_analyzer,
             analyzer_csv  = os.path.join(args.output_dir, "analyzer.csv"),
-            with_uartbone = False,
-            with_jtagbone = True,
+            with_uartbone = argdict["with_uartbone"],
+            with_jtagbone = argdict["with_jtagbone"],
         )
     else:
         soc = USB3SoC(platform,
             xci  = args.xci,
-            **usb3_soc_argdict(args))
+            **argdict)
     usb3_soc_build(parser, args, soc)
 
 if __name__ == "__main__":
