@@ -12,7 +12,8 @@ from litex.gen import LiteXModule
 from litex.gen.sim import run_simulation
 from litex.soc.interconnect import stream
 
-from usb3_pipe.gth_bringup import GTHBringup
+from usb3_pipe.gth_bringup import (GTHBringup, evaluate_gate0, evaluate_gate1_pattern,
+    evaluate_gate1_loopback)
 
 class FakeGTH:
     def __init__(self):

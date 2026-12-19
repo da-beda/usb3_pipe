@@ -306,6 +306,97 @@ class GTHBringup(LiteXModule):
             self._rx_hist_ctrl.status.eq(Cat(*rx_hist_ctrl)),
         ]
 
+# Gate 0/Gate 1 regression helpers (pure validation, unit-testable) ---------------------------------
+
+PATTERN_WORDS = [0xfbfbfbfb, 0x44332211, 0x88776655, 0xfdfdfdfd]
+PATTERN_CTRL  = [0x0f,       0x00,       0x00,       0x0f]
+GATE0_READY_FIELDS = [
+    "serdes_ready", "cplllock", "gtpowergood", "tx_done", "rx_done",
+    "tx_active", "rx_active", "tx_ready", "rx_ready",
+    "txresetdone", "rxresetdone",
+]
+
+
+def _check(name, ok, detail=""):
+    return {"check": name, "pass": bool(ok), "detail": str(detail)}
+
+
+def evaluate_gate0(status, oob, sys_clk_freq=125e6, freq_tol=0.02):
+    """Validate Gate 0 (power-good, CPLL, reset, clocks, OOB DRP)."""
+    checks = []
+    st = status.get("status", {})
+    for name in GATE0_READY_FIELDS:
+        checks.append(_check(f"status.{name}=1", st.get(name) == 1, st.get(name)))
+    # Note: with no RX signal (idle) the hard decoder may flag arbitrary 'rx_errors' /
+    # 'rx_decode_errors'; those are validated in Gate 1 with near-PCS loopback.  Gate 0 is
+    # about power-good, reset, clocks and OOB DRP.
+    expected = sys_clk_freq / 10.0  # FreqMeter gate = sys_clk_freq/10 sys cycles
+    freq = status.get("freq", {})
+    for key in ("tx_hz", "rx_hz"):
+        val = freq.get(key, 0)
+        checks.append(_check(f"{key} ~ {expected:.0f} (±{freq_tol*100:.1f}%)",
+                             abs(val - expected) <= expected * freq_tol, val))
+    checks.append(_check("oob-check pass", bool(oob.get("pass")),
+                         "; ".join(f"{c['check']}={c['pass']}" for c in oob.get("checks", []))))
+    return {"pass": all(c["pass"] for c in checks), "checks": checks,
+            "info": {"rx_errors": st.get("rx_errors"), "rx_decode_errors": st.get("rx_decode_errors"),
+                     "rxcdrlock": st.get("rxcdrlock"), "rx_idle": st.get("rx_idle"),
+                     "rx_elecidle": st.get("rx_elecidle")}}
+
+
+def evaluate_gate1_pattern(hist_words, hist_ctrl):
+    """Validate the 4 captured RX words/ctrl against the fixed pattern cycle.
+
+    hist_words is newest -> oldest (rx_hist0..3); hist_ctrl nibble i belongs to hist_words[i].
+    """
+    checks = []
+    words = [int(w) & 0xffffffff for w in hist_words]
+    ctrl = int(hist_ctrl) & 0xffff
+    nibbles = [(ctrl >> (4 * i)) & 0xf for i in range(4)]
+    checks.append(_check("4 RX words captured", len(words) == 4, len(words)))
+    checks.append(_check("word set matches pattern", set(words) == set(PATTERN_WORDS),
+                         [hex(w) for w in words]))
+    chrono = list(reversed(words))
+    rotations = [PATTERN_WORDS[r:] + PATTERN_WORDS[:r] for r in range(4)]
+    checks.append(_check("chronological order is cyclic pattern rotation", chrono in rotations,
+                         [hex(w) for w in chrono]))
+    bad_ctrl = []
+    for i, w in enumerate(words):
+        if w in PATTERN_WORDS:
+            exp = PATTERN_CTRL[PATTERN_WORDS.index(w)]
+            if nibbles[i] != exp:
+                bad_ctrl.append(f"hist{i}: word 0x{w:08x} ctrl 0x{nibbles[i]:x} != 0x{exp:x}")
+        else:
+            bad_ctrl.append(f"hist{i}: unknown word 0x{w:08x}")
+    checks.append(_check("K/data control nibbles preserved", not bad_ctrl, "; ".join(bad_ctrl)))
+    return {"pass": all(c["pass"] for c in checks), "checks": checks,
+            "hist_words": [hex(w) for w in words], "hist_ctrl": f"0x{ctrl:04x}",
+            "hist_ctrl_nibbles": [f"0x{n:x}" for n in nibbles]}
+
+
+def evaluate_gate1_loopback(status, min_words=1000):
+    """Validate near-PCS PRBS packet loopback and hard decoder error counters."""
+    checks = []
+    st = status.get("status", {})
+    prbs = status.get("prbs", {})
+    errs = status.get("rx_errors", {})
+    checks.append(_check("status.rx_errors=0", st.get("rx_errors") == 0, st.get("rx_errors")))
+    checks.append(_check("status.rx_decode_errors=0", st.get("rx_decode_errors") == 0,
+                         st.get("rx_decode_errors")))
+    checks.append(_check(f"prbs tx_words >= {min_words}", prbs.get("tx_words", 0) >= min_words,
+                         prbs.get("tx_words")))
+    checks.append(_check(f"prbs rx_words >= {min_words}", prbs.get("rx_words", 0) >= min_words,
+                         prbs.get("rx_words")))
+    checks.append(_check("prbs rx_packets > 0", prbs.get("rx_packets", 0) > 0, prbs.get("rx_packets")))
+    checks.append(_check("prbs rx_errors = 0", prbs.get("rx_errors", -1) == 0, prbs.get("rx_errors")))
+    for name in ("decoder_invalid", "code_invalid", "disparity", "bursts"):
+        checks.append(_check(f"hard decoder {name}=0", errs.get(name, -1) == 0, errs.get(name)))
+    checks.append(_check("hard decoder max_good_run > 0", errs.get("max_good_run", 0) > 0,
+                         errs.get("max_good_run")))
+    return {"pass": all(c["pass"] for c in checks), "checks": checks,
+            "prbs": prbs, "rx_errors": errs}
+
+
 def gth_bringup_analyzer_signals(bringup, serdes):
     """LiteScope probes for the GTH serdes-only bring-up mode (sys clock domain)."""
     gt = serdes.gth

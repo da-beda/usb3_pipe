@@ -19,6 +19,7 @@ Examples:
   ./bench/gth_bringup.py --csr-csv build/zcu104_bringup/csr.csv prbs-on
   ./bench/gth_bringup.py --csr-csv build/zcu104_bringup/csr.csv prbs-check --wait 1
   ./bench/gth_bringup.py --csr-csv build/zcu104_bringup/csr.csv watch --period 0.5
+  ./bench/gth_bringup.py --csr-csv build/zcu104_bringup/csr.csv gate01
 
 Expected DRP OOB fields (UG576 / GT Wizard reference):
   0x0063[14]   OOB_PWRUP = 1
@@ -34,6 +35,8 @@ import json
 import time
 
 from common import add_remote_args, open_remote # First: repository root on the path.
+from usb3_pipe.gth_bringup import (PATTERN_WORDS, PATTERN_CTRL, evaluate_gate0,
+    evaluate_gate1_pattern, evaluate_gate1_loopback)
 
 # Status CSR field map (offset -> name/width), from GTHBringup._status.
 STATUS_FIELDS = [
@@ -67,6 +70,9 @@ BRINGUP_CONTROLS = {
     "rx_polarity": "usb3_gth_bringup_rx_polarity",
     "rx_reset":    "usb3_gth_bringup_rx_reset",
     "prbs_enable": "usb3_gth_bringup_prbs_enable",
+    "com_enable":  "usb3_gth_bringup_com_enable",
+    "pattern_enable": "usb3_gth_bringup_pattern_enable",
+    "freeze":      "usb3_gth_bringup_freeze",
 }
 
 SERDES_DEBUG_CONTROLS = {
@@ -225,6 +231,75 @@ def gth_oob_check(client):
     regs = {addr: client.drp_read(addr) for addr in OOB_DRP_ADDRS}
     return oob_decode(regs)
 
+# Regression gates ---------------------------------------------------------------------------------
+
+def _set_controls_idle(client):
+    for name in ["prbs_enable", "pattern_enable", "com_enable", "freeze",
+                 "lfps_tx", "tx_polarity", "tx_inhibit", "rx_polarity",
+                 "rx_cdrhold", "rx_reset"]:
+        client.set_control(name, 0)
+    client.set_control("rx_align", 1)
+    client.set_control("tx_idle", 1)
+    client.set_control("loopback", 0)
+
+
+def run_gate0(client, args):
+    status = client.status()
+    oob = gth_oob_check(client)
+    result = evaluate_gate0(status, oob, sys_clk_freq=args.sys_clk_mhz * 1e6,
+                            freq_tol=args.freq_tol)
+    print(json.dumps({"gate": "gate0", "pass": result["pass"],
+                      "checks": result["checks"], "status": status, "oob": oob}, indent=1))
+    return result["pass"]
+
+
+def run_gate1(client, args):
+    _set_controls_idle(client)
+    client.clear()
+    client.set_control("loopback", 0b001)  # near-PCS loopback
+    client.set_control("tx_idle", 0)
+    client.set_control("rx_cdrhold", 1)
+    client.set_control("rx_align", 1)
+    # RX reset pulse.
+    client.set_control("rx_reset", 1)
+    time.sleep(args.ms / 1000.0)
+    client.set_control("rx_reset", 0)
+    time.sleep(0.2)
+    # COM alignment burst (required for RX word alignment).
+    client.set_control("com_enable", 1)
+    time.sleep(args.com_ms / 1000.0)
+    client.set_control("com_enable", 0)
+    time.sleep(0.05)
+    # Fixed pattern capture.
+    client.set_control("pattern_enable", 1)
+    time.sleep(args.pattern_wait)
+    client.set_control("freeze", 0)
+    time.sleep(0.01)
+    client.set_control("freeze", 1)
+    time.sleep(0.002)
+    hist = [client.read(f"usb3_gth_bringup_rx_hist{i}") for i in range(4)]
+    ctrl = client.read("usb3_gth_bringup_rx_hist_ctrl")
+    client.set_control("freeze", 0)
+    client.set_control("pattern_enable", 0)
+    pattern = evaluate_gate1_pattern(hist, ctrl)
+    # PRBS packet loopback (off/on reset of generator+checker, as validated on hardware).
+    client.set_control("prbs_enable", 1)
+    time.sleep(0.2)
+    client.set_control("prbs_enable", 0)
+    time.sleep(0.05)
+    client.set_control("prbs_enable", 1)
+    time.sleep(args.wait)
+    status = client.status()
+    loopback = evaluate_gate1_loopback(status)
+    client.set_control("prbs_enable", 0)
+    # Leave the link safe/idle.
+    _set_controls_idle(client)
+    result = {"gate": "gate1", "pass": bool(pattern["pass"] and loopback["pass"]),
+              "pattern": pattern, "loopback": loopback, "status": status}
+    print(json.dumps(result, indent=1))
+    return result["pass"]
+
+
 # Main ---------------------------------------------------------------------------------------------
 
 def main():
@@ -234,12 +309,16 @@ def main():
     parser.add_argument("--count",  default=1,   type=int, help="Watch iterations (0: infinite).")
     parser.add_argument("--wait",   default=1.0, type=float, help="Wait time (s) after prbs-on/reset.")
     parser.add_argument("--ms",     default=1.0, type=float, help="RX reset pulse time (ms).")
+    parser.add_argument("--com-ms", default=50.0, type=float, help="COM alignment burst time (ms).")
+    parser.add_argument("--pattern-wait", default=0.05, type=float, help="Pattern capture wait (s).")
+    parser.add_argument("--sys-clk-mhz", default=125.0, type=float, help="System clock (MHz) for frequency-meter check.")
+    parser.add_argument("--freq-tol", default=0.02, type=float, help="Frequency-meter relative tolerance.")
     parser.add_argument("--json",   action="store_true", help="JSON output (for commands with text).")
     parser.add_argument("commands", nargs="+", help=(
         "Commands: status, watch, clear, get <name>, set <name> <value>, lfps-on, lfps-off, "
         "loopback <off|near|N>, prbs-on, prbs-off, prbs-check, rx-reset, rx-cdrhold <0|1>, "
         "drp-read <addr>, drp-write <addr> <value>, drp-rmw <addr> <mask> <value>, "
-        "oob-check, drp-dump [path]"))
+        "oob-check, drp-dump [path], gate0, gate1, gate01"))
     args = parser.parse_args()
 
     bus = open_remote(args)
@@ -343,6 +422,15 @@ def main():
                 result = gth_oob_check(client)
                 print(json.dumps(result, indent=1))
                 if not result["pass"]:
+                    raise SystemExit(1)
+            elif cmd == "gate0":
+                if not run_gate0(client, args):
+                    raise SystemExit(1)
+            elif cmd == "gate1":
+                if not run_gate1(client, args):
+                    raise SystemExit(1)
+            elif cmd == "gate01":
+                if not run_gate0(client, args) or not run_gate1(client, args):
                     raise SystemExit(1)
             elif cmd == "drp-dump":
                 if i < len(cmds) and not cmds[i].startswith("drp-"):
