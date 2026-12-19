@@ -36,7 +36,8 @@ import time
 
 from common import add_remote_args, open_remote # First: repository root on the path.
 from usb3_pipe.gth_bringup import (PATTERN_WORDS, PATTERN_CTRL, evaluate_gate0,
-    evaluate_gate1_pattern, evaluate_gate1_loopback)
+    evaluate_gate1_pattern, evaluate_gate1_loopback, lfps_burst_parameters,
+    oob_sweep_plan)
 
 # Status CSR field map (offset -> name/width), from GTHBringup._status.
 STATUS_FIELDS = [
@@ -300,6 +301,78 @@ def run_gate1(client, args):
     return result["pass"]
 
 
+# Gate 2/3 bench helpers ---------------------------------------------------------------------------
+
+def run_lfps_burst(client, pulse_ms, count, gap_ms):
+    pulse_s, count, gap_s = lfps_burst_parameters(pulse_ms, count, gap_ms)
+    _set_controls_idle(client)
+    for i in range(count):
+        client.set_control("lfps_tx", 1)
+        time.sleep(pulse_s)
+        client.set_control("lfps_tx", 0)
+        if i < count - 1:
+            time.sleep(gap_s)
+    # Keep TX safely idle after the burst sequence.
+    client.set_control("lfps_tx", 0)
+    client.set_control("tx_idle", 1)
+    status = client.status()
+    result = {
+        "command": "lfps-burst",
+        "pulse_ms": pulse_ms,
+        "count": count,
+        "gap_ms": gap_ms,
+        "status": status["status"],
+        "freq": status["freq"],
+    }
+    print(json.dumps(result, indent=1))
+    return result
+
+
+def run_oob_sweep(client, dwell_s, keep_last=False):
+    originals = {addr: client.drp_read(addr) for addr in OOB_DRP_ADDRS}
+    plan = oob_sweep_plan(originals)
+    rows = []
+    for label, regs in plan:
+        changes = {}
+        for addr, value in regs.items():
+            current = client.drp_read(addr)
+            if current != value:
+                client.drp_write(addr, value)
+                changes[f"0x{addr:03x}"] = [f"0x{current:04x}", f"0x{value:04x}"]
+        client.clear()
+        if dwell_s > 0:
+            time.sleep(dwell_s)
+        status = client.status()
+        decoded = oob_decode(regs)
+        rows.append({
+            "config": label,
+            "writes": changes,
+            "oob_pass": decoded["pass"],
+            "checks": decoded["checks"],
+            "rx_elecidle": status["status"]["rx_elecidle"],
+            "rx_idle": status["status"]["rx_idle"],
+            "rx_errors": status["status"]["rx_errors"],
+            "rx_decode_errors": status["status"]["rx_decode_errors"],
+            "rxcdrlock": status["status"]["rxcdrlock"],
+            "counters": status["counters"],
+        })
+    restored = True
+    if not keep_last:
+        for addr, value in originals.items():
+            if client.drp_read(addr) != value:
+                client.drp_write(addr, value)
+            if client.drp_read(addr) != value:
+                restored = False
+    print(json.dumps({
+        "command": "oob-sweep",
+        "dwell_s": dwell_s,
+        "restored": restored if not keep_last else False,
+        "kept_last": bool(keep_last),
+        "rows": rows,
+    }, indent=1))
+    return restored or keep_last
+
+
 # Main ---------------------------------------------------------------------------------------------
 
 def main():
@@ -313,12 +386,17 @@ def main():
     parser.add_argument("--pattern-wait", default=0.05, type=float, help="Pattern capture wait (s).")
     parser.add_argument("--sys-clk-mhz", default=125.0, type=float, help="System clock (MHz) for frequency-meter check.")
     parser.add_argument("--freq-tol", default=0.02, type=float, help="Frequency-meter relative tolerance.")
+    parser.add_argument("--burst-ms", default=1.0, type=float, help="LFPS burst pulse width (ms).")
+    parser.add_argument("--bursts", default=1, type=int, help="Number of LFPS bursts for lfps-burst.")
+    parser.add_argument("--burst-gap-ms", default=1.0, type=float, help="Gap between LFPS bursts (ms).")
+    parser.add_argument("--sweep-dwell", default=0.25, type=float, help="Observation time per oob-sweep row (s).")
+    parser.add_argument("--sweep-keep", action="store_true", help="Leave the last oob-sweep configuration active.")
     parser.add_argument("--json",   action="store_true", help="JSON output (for commands with text).")
     parser.add_argument("commands", nargs="+", help=(
         "Commands: status, watch, clear, get <name>, set <name> <value>, lfps-on, lfps-off, "
         "loopback <off|near|N>, prbs-on, prbs-off, prbs-check, rx-reset, rx-cdrhold <0|1>, "
         "drp-read <addr>, drp-write <addr> <value>, drp-rmw <addr> <mask> <value>, "
-        "oob-check, drp-dump [path], gate0, gate1, gate01"))
+        "oob-check, drp-dump [path], gate0, gate1, gate01, lfps-burst, oob-sweep"))
     args = parser.parse_args()
 
     bus = open_remote(args)
@@ -397,6 +475,11 @@ def main():
                 arg = cmds[i]; i += 1
                 client.set_control("rx_cdrhold", int(arg, 0))
                 print(f"rx_cdrhold = {arg}")
+            elif cmd == "lfps-burst":
+                run_lfps_burst(client, args.burst_ms, args.bursts, args.burst_gap_ms)
+            elif cmd == "oob-sweep":
+                if not run_oob_sweep(client, args.sweep_dwell, args.sweep_keep):
+                    raise SystemExit(1)
             elif cmd == "drp-read":
                 addr = int(cmds[i], 0); i += 1
                 value = client.drp_read(addr)

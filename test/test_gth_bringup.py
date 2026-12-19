@@ -13,7 +13,7 @@ from litex.gen.sim import run_simulation
 from litex.soc.interconnect import stream
 
 from usb3_pipe.gth_bringup import (GTHBringup, evaluate_gate0, evaluate_gate1_pattern,
-    evaluate_gate1_loopback)
+    evaluate_gate1_loopback, lfps_burst_parameters, oob_sweep_plan, OOB_SWEEP_STEPS)
 
 class FakeGTH:
     def __init__(self):
@@ -210,6 +210,45 @@ class TestGTHBringup(unittest.TestCase):
                 self.assertEqual((ctrl >> (4*i)) & 0xf, expected[word])
 
         run_simulation(dut, [generator()])
+
+class TestGateHelpers(unittest.TestCase):
+    def test_lfps_burst_parameters(self):
+        self.assertEqual(lfps_burst_parameters(2.5, 3, 10.0), (0.0025, 3, 0.010))
+        for bad in [(0, 1, 0), (-1, 1, 0), (1, 0, 0), (1, 1, -1)]:
+            with self.assertRaises(ValueError):
+                lfps_burst_parameters(*bad)
+
+    def test_oob_sweep_plan(self):
+        addrs = [0x0005, 0x0017, 0x0063, 0x0067, 0x0068, 0x008A, 0x0118, 0x0119]
+        originals = {a: 0 for a in addrs}
+        originals.update({0x0017: 0x02e2, 0x0063: 0xc0c0, 0x0068: 0x0300, 0x0118: 0x4003})
+        plan = oob_sweep_plan(originals)
+        self.assertEqual([name for name, _ in plan], [name for name, _ in OOB_SWEEP_STEPS])
+        by_name = dict(plan)
+        # baseline preserves original fields.
+        base = by_name["wizard-default"]
+        self.assertEqual(base[0x0063], 0xc0c0)
+        self.assertEqual(base[0x0017], 0x02e2)
+        # cumulative settings.
+        raw = by_name["+usb_raw_elec=1"]
+        self.assertEqual(raw[0x0118] & 0x8000, 0x8000)  # USB_MODE=1
+        self.assertEqual(raw[0x0118] & 0x4000, 0x4000)  # ext_cntl still 1 before next row
+        self.assertEqual(raw[0x0119] & 0x8000, 0x8000)  # RAW_ELEC=1
+        p0 = by_name["+rxidle_p0_ctrl=0"]
+        self.assertEqual(p0[0x0068] & 0x0100, 0)        # bit8 cleared, bit9 preserved
+        self.assertEqual(p0[0x0068] & 0x0200, 0x0200)
+        ext = by_name["+usb_ext_cntl=0"]
+        self.assertEqual(ext[0x0118] & 0x4000, 0)
+        delay = by_name["+delay_elec=1"]
+        self.assertEqual(delay[0x0119] & 0x4000, 0x4000)
+        cdr = by_name["+cdr_hold_during_eidle"]
+        self.assertEqual(cdr[0x0067] & 0x0C00, 0x0C00)
+        div10 = by_name["oobdivctl=10"]
+        self.assertEqual(div10[0x0017] & 0x0180, 0x0100)
+        self.assertEqual(div10[0x0017] & ~0x0180, 0x02e2 & ~0x0180)
+        div00 = by_name["oobdivctl=00"]
+        self.assertEqual(div00[0x0017] & 0x0180, 0x0000)
+        self.assertEqual(len(plan), len(OOB_SWEEP_STEPS))
 
 if __name__ == "__main__":
     unittest.main()

@@ -409,3 +409,47 @@ def gth_bringup_analyzer_signals(bringup, serdes):
         serdes.sink.valid, serdes.sink.data, serdes.sink.ctrl,
         serdes.source.valid, serdes.source.data, serdes.source.ctrl,
     ]
+
+# Gate 2/3 bench helpers (pure, unit-testable) ------------------------------------------------------
+
+# Cumulative OOB/LFPS characterization sweep from docs/workarounds/gth-oob-lfps-primitive.md.
+# Each entry: (label, list of (addr, mask, value) RMW operations applied on top of the previous row).
+OOB_SWEEP_STEPS = [
+    ("wizard-default",        []),
+    ("usb_mode=1",            [(0x0118, 0x8000, 0x8000)]),
+    ("+usb_raw_elec=1",       [(0x0119, 0x8000, 0x8000)]),
+    ("+rxidle_p0_ctrl=0",     [(0x0068, 0x0100, 0x0000)]),
+    ("+usb_ext_cntl=0",       [(0x0118, 0x4000, 0x0000)]),
+    ("+delay_elec=1",         [(0x0119, 0x4000, 0x4000)]),
+    ("+cdr_hold_during_eidle",[(0x0067, 0x0C00, 0x0C00)]),
+    ("oobdivctl=10",          [(0x0017, 0x0180, 0x0100)]),
+    ("oobdivctl=00",          [(0x0017, 0x0180, 0x0000)]),
+]
+
+
+def lfps_burst_parameters(pulse_ms, count, gap_ms):
+    """Validate LFPS burst timing; returns (pulse_s, count, gap_s)."""
+    if not (pulse_ms > 0):
+        raise ValueError("pulse_ms must be > 0")
+    if count < 1:
+        raise ValueError("count must be >= 1")
+    if gap_ms < 0:
+        raise ValueError("gap_ms must be >= 0")
+    return pulse_ms / 1000.0, int(count), gap_ms / 1000.0
+
+
+def oob_sweep_plan(originals, steps=OOB_SWEEP_STEPS):
+    """Compute cumulative register values for the Gate-3 OOB/LFPS DRP sweep.
+
+    Returns [(label, {addr: value})] starting from a copy of originals; each
+    step applies (value & mask) into the selected bits and leaves others intact.
+    """
+    regs = {addr: int(val) & 0xffff for addr, val in originals.items()}
+    plan = []
+    for label, changes in steps:
+        for addr, mask, value in changes:
+            if addr not in regs:
+                raise KeyError(f"OOB sweep touches unread register 0x{addr:03x}")
+            regs[addr] = (regs[addr] & ~mask) | (value & mask)
+        plan.append((label, dict(regs)))
+    return plan
