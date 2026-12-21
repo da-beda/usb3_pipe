@@ -8,6 +8,7 @@ import unittest
 
 from migen import *
 from migen.fhdl.specials import Instance
+from migen.genlib.cdc import MultiReg
 
 from litex.build.xilinx import XilinxUSPPlatform
 from litex.gen import LiteXModule
@@ -19,6 +20,7 @@ from usb3_pipe.datapath import RXErrorSubstitution
 from usb3_pipe        import GTHUSB3SerDes, USB3PHY
 from usb3_pipe.debug  import USB3PHYDebug, USB3SerDesDebug
 from usb3_pipe.gth_bringup import GTHBringup
+from usb3_pipe.serdes import GTH4Hard8b10b, GTHTXControl
 
 # Helpers ------------------------------------------------------------------------------------------
 
@@ -37,6 +39,126 @@ def _input(instance, name):
     raise KeyError(name)
 
 # GTH hard-8b10b SerDes ----------------------------------------------------------------------------
+
+class TestGTHTXControl(unittest.TestCase):
+    def simulate(self, tx_clock, commands):
+        dut = Module()
+        dut.clock_domains.cd_sys = ClockDomain("sys")
+        dut.clock_domains.cd_tx  = ClockDomain("tx")
+        dut.submodules.control = control = GTHTXControl()
+
+        # Tuple order is electrical idle, raw bypass, LFPS level.
+        observed = []
+        def drive():
+            for (idle, raw, level), length, restart in commands:
+                yield dut.cd_tx.rst.eq(restart)
+                yield control.ready.eq(not restart)
+                yield control.idle.eq(idle)
+                yield control.bypass.eq(raw)
+                yield control.level.eq(level)
+                for _ in range(length):
+                    yield
+            for _ in range(24):
+                yield
+
+        @passive
+        def monitor():
+            while True:
+                observed.append(((yield control.idle_tx), (yield control.raw_tx),
+                                 (yield control.bit_tx)))
+                yield
+
+        # The LiteX common-reset FIFO aliases two clock domains internally.
+        # The simulator needs edges on the aliases as well as on the parent clocks.
+        uid = control.events.duid
+        clocks = {"sys": 100, "tx": tx_clock, f"from{uid}": 100, f"to{uid}": tx_clock}
+        run_simulation(dut, {"sys": drive(), "tx": monitor()}, clocks=clocks)
+        return observed
+
+    def test_idle_lfps_data(self):
+        from itertools import groupby
+
+        idle, data = (1, 0, 0), (0, 0, 0)
+        low, high  = (0, 1, 0), (0, 1, 1)
+        burst = [low, high] * 64
+        commands = [(idle, 10, False)]
+        commands += [(mode, 3, False) for mode in burst]
+        commands += [(idle, 9, False), (low, 3, False), (high, 3, False), (data, 16, False)]
+        for clock in [(100, 0), (100, 37), (98, 21), (102, 43)]:
+            with self.subTest(clock=clock):
+                runs = [(mode, len(list(words))) for mode, words in
+                        groupby(self.simulate(clock, commands))]
+                expected = [idle] + burst + [idle, low, high, data]
+                self.assertEqual([mode for mode, _ in runs], expected)
+                # Same-rate clocks keep 3 words per half-period at any fixed phase.
+                if clock[0] == 100:
+                    self.assertTrue(all(n == 3 for mode, n in runs if mode[1]))
+
+    def test_restart_during_lfps(self):
+        from itertools import groupby
+
+        idle, data = (1, 0, 0), (0, 0, 0)
+        low, high  = (0, 1, 0), (0, 1, 1)
+        # Flush a queued transition. The final mode is already present before
+        # restart ends and must be sampled even without another sys transition.
+        commands = [(low, 14, False), (high, 1, False), (low, 12, True),
+                    (low, 15, False), (data, 16, False)]
+        waveform = self.simulate((100, 25), commands)
+        self.assertEqual([mode for mode, _ in groupby(waveform)], [idle, low, idle, low, data])
+
+    def test_idle_lfps_data_at_wizard_inputs(self):
+        # Exercise the actual wrapper up to the hard IP pins. Model only the
+        # Wizard's ready indications and clock edges, never the analog lane.
+        dut = GTH4Hard8b10b(Signal(), 125e6, Signal(), _pads("p", "n"), _pads("p", "n"))
+        dut.clock_domains.cd_sys = ClockDomain("sys")
+        fragment = dut.get_fragment()
+        ip = _instance(fragment, "gth_usb3_hard8b10b")
+        fragment.specials.remove(ip)
+        ports = [_input(ip, name) for name in (
+            "txelecidle_in", "tx8b10bbypass_in", "gtwiz_userdata_tx_in",
+            "txctrl0_in", "txctrl1_in", "txctrl2_in")]
+        observed = []
+
+        def drive():
+            yield dut.tx_idle.eq(1)
+            yield dut.sink.data.eq(0x76543210)
+            yield dut.sink.ctrl.eq(5)
+            for pin in ip.items:
+                if pin.name in ("gtwiz_userclk_tx_active_out", "gtwiz_reset_tx_done_out"):
+                    yield pin.expr.eq(1)
+            for _ in range(24):
+                yield
+            yield dut.tx_idle.eq(0)
+            yield dut.tx_produce_pattern.eq(1)
+            for level in (1, 0, 1, 0):
+                yield dut.tx_pattern.eq(level)
+                for _ in range(3):
+                    yield
+            yield dut.tx_produce_pattern.eq(0)
+            for _ in range(16):
+                yield
+
+        @passive
+        def monitor():
+            while True:
+                word = []
+                for port in ports:
+                    word.append((yield port))
+                observed.append(tuple(word))
+                yield
+
+        uid = dut.tx_control.events.duid
+        clocks = {"sys": 100, "rx": 100, "rx_status": 100, "tx": (100, 25), "tx_status": (100, 25),
+                  f"from{uid}": 100, f"to{uid}": (100, 25)}
+        run_simulation(fragment, {"sys": drive(), "tx": monitor()}, clocks=clocks)
+        high = (0, 15, 0xffffffff, 15, 15, 0)
+        low  = (0, 15, 0, 0, 0, 0)
+        data = (0, 0, 0x76543210, 0, 0, 5)
+        first = next(i for i, word in enumerate(observed) if not word[0])
+        self.assertGreaterEqual(first, 24)
+        self.assertEqual(observed[first:first+12], ([high]*3 + [low]*3)*2)
+        self.assertEqual(set(observed[first+12:]), {data})
+
 
 class TestGTHUSB3SerDes(unittest.TestCase):
     def make_serdes(self):
@@ -66,6 +188,24 @@ class TestGTHUSB3SerDes(unittest.TestCase):
         self.assertEqual(_input(ip, "txpdelecidlemode_in").value, 1)
         self.assertEqual(_input(ip, "txdiffctrl_in").value, 0b11000)
         self.assertEqual(_input(ip, "txdetectrx_in").value, 0)
+        self.assertIs(_input(ip, "txelecidle_in"), serdes.gth.tx_control.idle_tx)
+        for port, source, domain in [
+            ("txinhibit_in",     serdes.gth.tx_inhibit,  "tx"),
+            ("txpolarity_in",    serdes.gth.tx_polarity, "tx"),
+            ("rxpolarity_in",    serdes.gth.rx_polarity, "rx"),
+            ("rxmcommaalignen_in", serdes.gth.rx_align, "rx"),
+            ("rxpcommaalignen_in", serdes.gth.rx_align, "rx"),
+        ]:
+            with self.subTest(port=port):
+                dst = _input(ip, port)
+                crossing, = [s for s in fragment.specials if isinstance(s, MultiReg) and s.o is dst]
+                self.assertEqual(crossing.odomain, domain)
+                self.assertGreaterEqual(crossing.n, 2)
+                if port in ("txinhibit_in", "rxmcommaalignen_in", "rxpcommaalignen_in"):
+                    self.assertTrue(any(getattr(s, "l", None) is crossing.i and s.r is source
+                        for s in fragment.sync["sys"]))
+                else:
+                    self.assertIs(crossing.i, source)
         self.assertIsInstance(_input(ip, "rxcdrhold_in"), Signal)
         self.assertIsInstance(_input(ip, "gtrefclk0_in"), Signal)
 

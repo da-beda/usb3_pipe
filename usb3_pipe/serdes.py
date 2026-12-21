@@ -910,6 +910,42 @@ class GTHHard8b10bDecoder:
         self.invalid         = Signal(name=f"{name}_invalid")
         self.disparity_error = Signal(name=f"{name}_disparity_error")
 
+class GTHTXControl(LiteXModule):
+    """Transfer electrical idle, LFPS bypass and level together (USB 3.2 section 6.9).
+
+    Both clocks are nominally 125 MHz. LFPS changes level only every few words. Queue
+    transitions so a small clock offset cannot accumulate over a long burst. After a
+    TX restart discard stale transitions and resend the current mode.
+    """
+    def __init__(self):
+        self.ready   = Signal()        # sys
+        self.idle    = Signal()        # sys
+        self.bypass  = Signal()        # sys
+        self.level   = Signal()        # sys
+        self.idle_tx = Signal(reset=1) # tx
+        self.raw_tx  = Signal()        # tx
+        self.bit_tx  = Signal()        # tx
+
+        # # #
+
+        self.events = events = stream.ClockDomainCrossing(
+            [("mode", 3)], cd_from="sys", cd_to="tx", depth=8,
+            with_common_rst=True, with_rst_gating=True)
+        request = Cat(self.idle, self.bypass, self.level)
+        initial = Signal(reset=1)
+        self.sync += If(~self.ready,
+            initial.eq(1),
+            events.sink.valid.eq(0),
+        ).Elif(~events.sink.valid | events.sink.ready,
+            events.sink.valid.eq(initial | (events.sink.mode != request)),
+            events.sink.mode.eq(request),
+            initial.eq(0),
+        )
+        self.comb += events.source.ready.eq(1)
+        self.sync.tx += If(events.source.valid,
+            Cat(self.idle_tx, self.raw_tx, self.bit_tx).eq(events.source.mode)
+        )
+
 class GTH4Hard8b10b(LiteXModule):
     """GTHE4 wrapper around a generated GT Wizard hard 8b/10b IP.
 
@@ -944,7 +980,8 @@ class GTH4Hard8b10b(LiteXModule):
         self.rx_cdrhold  = Signal()
         self.decoders = [GTHHard8b10bDecoder(f"gth_decoder{i}") for i in range(4)]
 
-        # Status outputs for bring-up/debug (raw IP outputs; synchronize before sys use).
+        # Clock-active and reset-done handshake flags below are sampled in sys.
+        # Other IP outputs are raw and must be synchronized before sys use.
         self.cplllock     = Signal()
         self.gtpowergood  = Signal()
         self.tx_done      = Signal()
@@ -970,24 +1007,48 @@ class GTH4Hard8b10b(LiteXModule):
         reset_all      = Signal()
         reset_rx_dp    = Signal()
         userclk_reset  = Signal()
-        tx_ready_i     = Signal()
-        rx_ready_i     = Signal()
-        tx_ready_sys   = Signal()
-        rx_ready_sys   = Signal()
+        tx_done_raw    = Signal()
+        rx_done_raw    = Signal()
+        tx_active_raw  = Signal()
+        rx_active_raw  = Signal()
+        tx_inactive_sys = Signal(reset=1)
+        rx_inactive_sys = Signal(reset=1)
         self.comb += [
             reset_all.eq(~self.tx_enable),
             reset_rx_dp.eq(~self.rx_enable),
             userclk_reset.eq(~self.gtpowergood),
-            tx_ready_i.eq(self.tx_done & self.tx_active),
-            rx_ready_i.eq(self.rx_done & self.rx_active),
+        ]
+        # The Wizard already synchronizes its clock-active flags internally.
+        # Require two live user-clock edges before accepting each indication.
+        # Loss of active asynchronously sets the qualifier even with the user
+        # clock stopped. The datapath reset depends on ready, so keep it out of
+        # this handshake. Use the reset synchronizer output directly.
+        self.cd_tx_status = ClockDomain()
+        self.cd_rx_status = ClockDomain()
+        self.comb += [
+            self.cd_tx_status.clk.eq(tx_usrclk2),
+            self.cd_rx_status.clk.eq(rx_usrclk2),
         ]
         self.specials += [
-            MultiReg(tx_ready_i, tx_ready_sys),
-            MultiReg(rx_ready_i, rx_ready_sys),
+            AsyncResetSynchronizer(self.cd_tx_status, ~tx_active_raw),
+            AsyncResetSynchronizer(self.cd_rx_status, ~rx_active_raw),
+        ]
+        # Synchronize before combining flags. Register the async reset request.
+        self.specials += [
+            MultiReg(tx_done_raw,   self.tx_done),
+            MultiReg(rx_done_raw,   self.rx_done),
+            MultiReg(self.cd_tx_status.rst, tx_inactive_sys, reset=1),
+            MultiReg(self.cd_rx_status.rst, rx_inactive_sys, reset=1),
         ]
         self.comb += [
-            self.tx_ready.eq(tx_ready_sys),
-            self.rx_ready.eq(rx_ready_sys),
+            self.tx_active.eq(~tx_inactive_sys),
+            self.rx_active.eq(~rx_inactive_sys),
+        ]
+        self.sync += [
+            self.tx_ready.eq(self.tx_done & self.tx_active),
+            self.rx_ready.eq(self.rx_done & self.rx_active),
+        ]
+        self.comb += [
             self.cd_tx.clk.eq(tx_usrclk2),
             self.cd_rx.clk.eq(rx_usrclk2),
         ]
@@ -1007,22 +1068,48 @@ class GTH4Hard8b10b(LiteXModule):
         txctrl1     = Signal(16)
         txctrl2     = Signal(8)
         txbypass    = Signal(8)
-        pat         = self.tx_pattern[0]
+        self.tx_control = control = GTHTXControl()
+        self.comb += [
+            control.ready.eq(self.tx_ready),
+            control.idle.eq(self.tx_idle),
+            control.bypass.eq(self.tx_produce_pattern),
+            control.level.eq(self.tx_pattern[0]),
+        ]
+        # The GT samples these controls on its own user clocks.
+        tx_polarity = Signal()
+        tx_inhibit  = Signal()
+        rx_polarity = Signal()
+        rx_align    = Signal()
+        # Both enables can decode multiple LTSSM state bits. Keep that
+        # combinational logic on the source side of a sys register.
+        inhibit_sys = Signal()
+        align_sys   = Signal(reset=1)
+        self.sync += [
+            inhibit_sys.eq(self.tx_inhibit),
+            align_sys.eq(self.rx_align),
+        ]
+        self.specials += [
+            MultiReg(self.tx_polarity, tx_polarity, "tx"),
+            MultiReg(inhibit_sys,      tx_inhibit,  "tx"),
+            MultiReg(self.rx_polarity, rx_polarity, "rx"),
+            MultiReg(align_sys,        rx_align,    "rx", reset=1),
+        ]
+        pat = control.bit_tx
         self.comb += [
             self.sink.ready.eq(1),
             self.source.valid.eq(1),
             self.source.data.eq(rx_userdata),
             self.source.ctrl.eq(rxctrl0[:4]),
             # Normal data / LFPS: per-byte 8b10b bypass with all-0/all-1 symbols.
-            txdata.eq(Mux(self.tx_produce_pattern,
+            txdata.eq(Mux(control.raw_tx,
                 Replicate(pat, 32), self.sink.data)),
-            txctrl2.eq(Mux(self.tx_produce_pattern,
+            txctrl2.eq(Mux(control.raw_tx,
                 Constant(0, 8), Cat(self.sink.ctrl, Constant(0, 4)))),
-            txctrl0.eq(Mux(self.tx_produce_pattern,
+            txctrl0.eq(Mux(control.raw_tx,
                 Cat(Replicate(pat, 4), Constant(0, 12)), Constant(0, 16))),
-            txctrl1.eq(Mux(self.tx_produce_pattern,
+            txctrl1.eq(Mux(control.raw_tx,
                 Cat(Replicate(pat, 4), Constant(0, 12)), Constant(0, 16))),
-            txbypass.eq(Mux(self.tx_produce_pattern, 0x0f, 0)),
+            txbypass.eq(Mux(control.raw_tx, 0x0f, 0)),
         ]
         for i, decoder in enumerate(self.decoders):
             self.comb += [
@@ -1037,16 +1124,16 @@ class GTH4Hard8b10b(LiteXModule):
             i_gtwiz_userclk_rx_reset_in       = userclk_reset,
             o_gtwiz_userclk_tx_usrclk2_out    = tx_usrclk2,
             o_gtwiz_userclk_rx_usrclk2_out    = rx_usrclk2,
-            o_gtwiz_userclk_tx_active_out     = self.tx_active,
-            o_gtwiz_userclk_rx_active_out     = self.rx_active,
+            o_gtwiz_userclk_tx_active_out     = tx_active_raw,
+            o_gtwiz_userclk_rx_active_out     = rx_active_raw,
             i_gtwiz_reset_clk_freerun_in      = sys_clk,
             i_gtwiz_reset_all_in              = reset_all,
             i_gtwiz_reset_tx_pll_and_datapath_in = 0,
             i_gtwiz_reset_tx_datapath_in      = 0,
             i_gtwiz_reset_rx_pll_and_datapath_in = 0,
             i_gtwiz_reset_rx_datapath_in      = reset_rx_dp,
-            o_gtwiz_reset_tx_done_out         = self.tx_done,
-            o_gtwiz_reset_rx_done_out         = self.rx_done,
+            o_gtwiz_reset_tx_done_out         = tx_done_raw,
+            o_gtwiz_reset_rx_done_out         = rx_done_raw,
             # User data. 8b10b hard encoder/decoder enabled.
             i_gtwiz_userdata_tx_in            = txdata,
             o_gtwiz_userdata_rx_out           = rx_userdata,
@@ -1070,11 +1157,11 @@ class GTH4Hard8b10b(LiteXModule):
             i_rxcdrhold_in                    = self.rx_cdrhold,
             i_rxcommadeten_in                 = 1,
             i_rxelecidlemode_in               = 0b00,
-            i_rxmcommaalignen_in              = self.rx_align,
+            i_rxmcommaalignen_in              = rx_align,
             i_rxoobreset_in                   = 0,
-            i_rxpcommaalignen_in              = self.rx_align,
+            i_rxpcommaalignen_in              = rx_align,
             i_rxpd_in                         = 0b00,
-            i_rxpolarity_in                   = self.rx_polarity,
+            i_rxpolarity_in                   = rx_polarity,
             i_rxslide_in                      = 0,
             i_tx8b10bbypass_in                = txbypass,
             i_tx8b10ben_in                    = 1,
@@ -1083,11 +1170,11 @@ class GTH4Hard8b10b(LiteXModule):
             i_txctrl2_in                      = txctrl2,
             i_txdetectrx_in                   = 0,
             i_txdiffctrl_in                   = 0b11000,
-            i_txelecidle_in                   = self.tx_idle,
-            i_txinhibit_in                    = self.tx_inhibit,
+            i_txelecidle_in                   = control.idle_tx,
+            i_txinhibit_in                    = tx_inhibit,
             i_txpd_in                         = 0b00,
             i_txpdelecidlemode_in             = 1,
-            i_txpolarity_in                   = self.tx_polarity,
+            i_txpolarity_in                   = tx_polarity,
             i_txpostcursor_in                 = 0,
             i_txprecursor_in                  = 0,
             # Status / receive controls.

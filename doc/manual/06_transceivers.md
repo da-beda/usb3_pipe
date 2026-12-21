@@ -77,6 +77,18 @@ offers. The signaling itself is described in [LFPS](#lt-lfps).
 then all zeros: the toggling pattern is the LFPS square wave. Between bursts it sets the
 transceiver's TX electrical idle input. The Gowin GTR12 differs: see its section below.
 
+The ZCU104 GTH wrapper queues each change of electrical idle, encoder bypass and LFPS level
+as one event in an eight-entry asynchronous FIFO. The transmitter applies all three together
+on its own 125 MHz clock. A TX reset flushes the queue. The output stays idle until the
+current mode arrives.
+
+The wrapper checks each GT Wizard clock-active output on its own user clock before
+reporting it to the system. Two clock edges qualify activation. Loss of the flag clears
+the qualification even if that clock stops. The system combines the synchronized flags
+with reset completion. Comma alignment and TX inhibit pass through a system register
+before synchronization, so a change of several state bits cannot send a transient
+command to the transceiver.
+
 **Receive.** The OOB detector of the transceiver reports when the line is idle. Its output toggles
 during a burst, so the wrapper reports idle only after ten consecutive idle cycles
 (`RXIdleFilter`). A Warm Reset is a long LFPS burst, which the receiver must tell from data.
