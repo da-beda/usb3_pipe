@@ -525,6 +525,72 @@ class WarmResetChecks(LTSSMDriver):
             yield from self.expect(dut, "Polling.LFPS", 16)
         run(warm_reset_dut(src), generator)
 
+class TestLTSSMRxDetect(unittest.TestCase, LTSSMDriver):
+    # Rx.Detect.Active/Quiet (7.5.3), with_rx_detect.
+    def dut(self, **kwargs):
+        return new_dut(with_rx_detect=True, **kwargs)
+
+    def detect(self, dut, present):
+        # Detection completed by the SerDes.
+        yield dut.rx_detect_present.eq(present)
+        yield from pulse(dut.rx_detect_done)
+
+    def test_disabled_by_default(self):
+        dut = new_dut()
+        dut.finalize()
+        self.assertFalse([name for name in dut.fsm.encoding if name.startswith("Rx.Detect")])
+
+    def test_power_on_and_outputs(self):
+        # Power-on state, held in electrical idle until the end of the detection.
+        def generator(dut):
+            self.assertEqual((yield from state(dut)), "Rx.Detect.Active")
+            for name in ["Rx.Detect.Active", "Rx.Detect.Quiet"]:
+                yield from self.expect(dut, name)
+                expected = {n: int(n == "lfps_tx_idle") for n in OUTPUTS}
+                self.assertEqual((yield from outputs(dut)), expected)
+                self.assertEqual((yield dut.rx_detect), int(name == "Rx.Detect.Active"))
+                if name == "Rx.Detect.Active":
+                    self.assertTrue((yield from stay_in(dut, name, 200)))
+                    yield from self.detect(dut, present=0)
+        run(self.dut(), generator)
+
+    def test_quiet_timeout_and_retries(self):
+        # No receiver: one detection every 12ms, still going on after 8 of them (no USB 2.0
+        # fallback), for both port roles. The training starts when the receiver appears.
+        for ds_port in [0, 1]:
+            with self.subTest(ds_port=ds_port):
+                def generator(dut):
+                    yield dut.ds_port.eq(ds_port)
+                    for _ in range(10):
+                        yield from self.expect(dut, "Rx.Detect.Active", 4)
+                        yield from self.detect(dut, present=0)
+                        yield from self.expect(dut, "Rx.Detect.Quiet", 4)
+                        n = yield from wait_state(dut, "Rx.Detect.Active", 2*cycles(12e-3))
+                        self.assertIsNotNone(n)
+                        self.assertLessEqual(abs(n - cycles(12e-3)), 4)
+                    yield from self.detect(dut, present=1)
+                    yield from self.expect(dut, "Polling.LFPS", 4)
+                run(self.dut(), generator)
+
+    def test_training_failure_and_warm_reset(self):
+        # Training failure, Warm Reset in Rx.Detect.Quiet: SerDes RX re-initialization, then Rx.Detect.
+        def generator(dut):
+            yield from self.detect(dut, present=1)
+            yield from self.goto(dut, "Polling.Active")
+            yield from self.expect(dut, "Polling.ExitToRxDetect", cycles(12e-3) + 16)
+            self.assertEqual((yield dut.rx_detect), 0)
+            yield from self.expect(dut, "Rx.Detect.Active", 80)
+            # Warm Reset during the detection: seen after it.
+            yield dut.lfps_rx_reset.eq(1)
+            self.assertTrue((yield from stay_in(dut, "Rx.Detect.Active", 32)))
+            yield from self.detect(dut, present=0)
+            yield from self.expect(dut, "WarmReset", 4)
+            self.assertTrue((yield from stay_in(dut, "WarmReset", 32)))
+            yield dut.lfps_rx_reset.eq(0)
+            yield from self.expect(dut, "Polling.ExitToRxDetect", 16)
+            yield from self.expect(dut, "Rx.Detect.Active", 80)
+        run(self.dut(), generator)
+
 class TestLTSSMWarmReset(unittest.TestCase, WarmResetChecks):
     def test_ufp_warm_reset_detect(self):
         for src in ["U0", "U1", "U2", "U3", "Compliance", "Loopback", "Loopback.Master"]:

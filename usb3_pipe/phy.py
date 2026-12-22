@@ -349,6 +349,8 @@ class USB3PHY(LiteXModule):
       gen2_capable SerDes (raw words, 10Gbps rate), the training continues at 10Gbps on the
       Gen2PIPE (add_gen2: Gen 2 TSEQ/TS1/TS2, SDS/Logical Idle, gen2_active), else at Gen 1 speed.
       The Link Layer switches to SuperSpeedPlus operation on gen2_active (usb3_core.link).
+    - with_rx_detect (Gen 1x1, rx_detect_capable SerDes): Rx.Detect before the training (7.5.3), see
+      USB3LTSSM.
     - with_u1u2=False (Gen 1x1): no U1/U2 Link Power Management (less logic, see USB3LTSSM).
     - pipe_cd (Gen 1x1): USB3PIPE (and SerDes, renamed by the caller) in the pipe_cd clock domain at
       pipe_clk_freq (>= 125MHz), LTSSM and Link interface in sys (LinkWordsCDC): ex. sys at 62.5MHz
@@ -383,7 +385,8 @@ class USB3PHY(LiteXModule):
     """
     def __init__(self, serdes, sys_clk_freq, role="device", with_endianness_swap=True,
         timer_scale=1, lanes=1, x2_capable=True, gen2_capable=False, deskew_depth=8, link_words=1,
-        lane_swap_detect=None, pipe_cd=None, pipe_clk_freq=None, pipe_rx_depth=None, with_u1u2=True):
+        lane_swap_detect=None, pipe_cd=None, pipe_clk_freq=None, pipe_rx_depth=None, with_u1u2=True,
+        with_rx_detect=False):
         assert role in ["device", "host"], f"role: device or host ({role})."
         assert lanes in [1, 2], f"lanes: 1 or 2 ({lanes})."
         serdes = [serdes] if lanes == 1 else serdes
@@ -403,6 +406,10 @@ class USB3PHY(LiteXModule):
         self.pipe_clk_freq = pipe_clk_freq
         self.with_u1u2  = with_u1u2 # U1/U2 Link Power Management (USB3LTSSM with_u1u2).
         assert with_u1u2 or (lanes == 1), "lanes=2: with_u1u2."
+        assert (not with_rx_detect) or ((lanes == 1) and (pipe_cd is None)), \
+            "with_rx_detect: lanes=1 without pipe_cd."
+        assert (not with_rx_detect) or getattr(serdes[0], "rx_detect_capable", False), \
+            "with_rx_detect: SerDes without receiver detection."
         # Link interface defaults (USB3PHY_LINK_INTERFACE), overridden by add_gen2 (ssp_capable,
         # gen2_active) and add_pipe_cd_datapath (rx_throttle, rx_t2_credits).
         self.ssp_capable   = False
@@ -429,8 +436,14 @@ class USB3PHY(LiteXModule):
             self.pipe  = pipe
             self.pipes = [pipe]
             self.ltssm = ltssm = USB3LTSSM(sys_clk_freq=sys_clk_freq, timer_scale=timer_scale,
-                ssp=ssp, with_u1u2=with_u1u2)
+                ssp=ssp, with_u1u2=with_u1u2, with_rx_detect=with_rx_detect)
             self.comb += ltssm.ds_port.eq(role == "host")
+            if with_rx_detect:
+                self.comb += [
+                    serdes[0].rx_detect.eq(ltssm.rx_detect),
+                    ltssm.rx_detect_done.eq(serdes[0].rx_detect_done),
+                    ltssm.rx_detect_present.eq(serdes[0].rx_detect_present),
+                ]
             if ssp:
                 self.add_ssp_polling(pipe, serdes[0], sys_clk_freq, role, timer_scale,
                     x2_capable=False, gen2_capable=True)

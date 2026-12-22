@@ -39,5 +39,44 @@ class TestPHYRXReset(unittest.TestCase):
         self.assertTrue(all(rx_reset for state, rx_reset in dut.samples
             if state == exit_to_rx_detect))
 
+# Receiver Detection -------------------------------------------------------------------------------
+
+class TestPHYRXDetect(unittest.TestCase):
+    def test_no_lfps_before_receiver(self):
+        # Nothing is transmitted until the SerDes detects a receiver, then Polling.LFPS starts.
+        for role in ["device", "host"]:
+            with self.subTest(role=role):
+                gt  = GTModel(tx_ready=False, rx_detect_cycles=20)
+                dut = USB3PHY(serdes=gt, sys_clk_freq=int(125e6), role=role,
+                    with_endianness_swap=False, timer_scale=10000, with_rx_detect=True)
+                dut.submodules += gt
+                polling = dut.ltssm_states["Polling.LFPS"]
+
+                def generator(dut):
+                    detections, bursts = 0, 0
+                    yield gt.rx_idle.eq(1) # No LFPS received (Warm Reset).
+                    yield
+                    for _ in range(600):
+                        detections += (yield gt.rx_detect_done)
+                        self.assertEqual((yield gt.tx_idle), 1)
+                        self.assertEqual((yield gt.tx_lfps), 0)
+                        self.assertNotEqual((yield dut.ltssm_state), polling)
+                        yield
+                    self.assertGreaterEqual(detections, 3)
+                    yield gt.rx_present.eq(1)
+                    for _ in range(1200):
+                        bursts += (yield gt.tx_lfps)
+                        if bursts:
+                            self.assertEqual((yield gt.rx_detect), 0)
+                        yield
+                    self.assertGreater(bursts, 0)
+                    self.assertEqual((yield dut.ltssm_state), polling)
+
+                run_simulation(dut, generator(dut))
+
+    def test_serdes_without_detection(self):
+        with self.assertRaises(AssertionError):
+            USB3PHY(serdes=GTModel(), sys_clk_freq=int(125e6), with_rx_detect=True)
+
 if __name__ == "__main__":
     unittest.main()

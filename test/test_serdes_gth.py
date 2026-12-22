@@ -21,7 +21,7 @@ from usb3_pipe.datapath import RXErrorSubstitution
 from usb3_pipe        import GTHUSB3SerDes, USB3PHY
 from usb3_pipe.debug  import USB3PHYDebug, USB3SerDesDebug
 from usb3_pipe.gth_bringup import GTHBringup
-from usb3_pipe.serdes import GTH4Hard8b10b, GTHTXControl
+from usb3_pipe.serdes import GTH4Hard8b10b, GTHRXDetect, GTHTXControl
 
 # Helpers ------------------------------------------------------------------------------------------
 
@@ -161,6 +161,81 @@ class TestGTHTXControl(unittest.TestCase):
         self.assertEqual(set(observed[first+12:]), {data})
 
 
+class TestGTHRXDetect(unittest.TestCase):
+    def simulate(self, answers, ready_drop=None, clocks={"sys": 100, "tx": (98, 21), "rx": (103, 47)}):
+        """Run one detection per answer: True/False (receiver) or None (no PHYSTATUS). GTH model:
+        also a PHYSTATUS pulse with RXSTATUS = 0 at each power state change."""
+        dut = Module()
+        for name in clocks:
+            setattr(dut.clock_domains, f"cd_{name}", ClockDomain(name))
+        dut.submodules.detector = detector = GTHRXDetect(125e6, power_time=60/125e6, timeout_time=100/125e6)
+        results, samples, state = [], [], {}
+
+        def drive():
+            yield detector.ready.eq(1)
+            for i, answer in enumerate(answers):
+                state["answer"] = answer
+                yield detector.request.eq(1)
+                yield
+                for n in range(1000):
+                    if ready_drop is not None:
+                        yield detector.ready.eq(n not in ready_drop)
+                    if (yield detector.done):
+                        break
+                    yield
+                self.assertEqual((yield detector.done), 1)
+                results.append(((yield detector.present), (yield detector.timed_out), n))
+                yield detector.request.eq(0)
+                yield
+                self.assertEqual((yield detector.done), 0)
+                for _ in range(10):
+                    yield
+
+        @passive
+        def gth():
+            power_d, detect_d, events = 0, 0, []
+            while True:
+                power, detect = (yield detector.txpd), (yield detector.txdetectrx)
+                samples.append((power, detect))
+                if power != power_d:
+                    events.append([12, 0b000])
+                if detect and not detect_d and state["answer"] is not None:
+                    events.append([20, 0b011 if state["answer"] else 0b000])
+                power_d, detect_d = power, detect
+                pulses = [status for delay, status in events if delay == 0]
+                events = [[delay - 1, status] for delay, status in events if delay]
+                yield detector.phystatus.eq(bool(pulses))
+                yield detector.rxstatus.eq(pulses[0] if pulses else 0)
+                yield
+
+        run_simulation(dut, {"sys": drive(), "rx": gth()}, clocks=clocks)
+        # Detection only in P1, power states limited to P0/P1.
+        self.assertTrue(all(power == 0b10 for power, detect in samples if detect))
+        self.assertEqual({power for power, _ in samples}, {0b00, 0b10})
+        self.assertEqual(samples[-1], (0b00, 0))
+        # P1 before (at least the sys power_time, in rx cycles with margin) and after the detection.
+        first = next(i for i, (_, detect) in enumerate(samples) if detect)
+        self.assertGreaterEqual(sum(power == 0b10 for power, _ in samples[:first]), 50)
+        return results
+
+    def test_present_absent(self):
+        for clocks in [{"sys": 100, "tx": (98, 21), "rx": (103, 47)},
+                       {"sys": 100, "tx": (102, 0), "rx": (97, 5)}]:
+            with self.subTest(clocks=clocks):
+                results = self.simulate([True, False, False, True, True], clocks=clocks)
+                self.assertEqual([r[:2] for r in results], [(1, 0), (0, 0), (0, 0), (1, 0), (1, 0)])
+
+    def test_no_answer(self):
+        # Reported, never taken for a receiver, and no effect on the next detection.
+        results = self.simulate([True, None, True, False])
+        self.assertEqual([r[:2] for r in results], [(1, 0), (0, 1), (1, 0), (0, 0)])
+
+    def test_rx_reinit_before_detection(self):
+        # RX re-initialization still in progress at the request: P1 time counted after it.
+        results = self.simulate([True], ready_drop=range(10, 200))
+        self.assertEqual(results[0][:2], (1, 0))
+        self.assertGreater(results[0][2], 200 + 60)
+
 class TestGTHUSB3SerDes(unittest.TestCase):
     def make_serdes(self, **kwargs):
         platform = XilinxUSPPlatform("xczu7ev-ffvc1156-2-e", io=[])
@@ -195,6 +270,28 @@ class TestGTHUSB3SerDes(unittest.TestCase):
             self.assertIs(flag.cd, getattr(serdes.gth, f"cd_rx_lfps_det{i}"))
             self.assertEqual(len([s for s in fragment.specials
                 if isinstance(s, MultiReg) and s.i is flag.cd.rst]), 1)
+
+    def test_rx_detect_ports(self):
+        # Off by default: P0, no detection, status outputs not connected.
+        serdes = self.make_serdes()
+        ip     = _instance(serdes.get_fragment(), "gth_usb3_hard8b10b")
+        self.assertFalse(serdes.rx_detect_capable)
+        self.assertEqual(_input(ip, "txpd_in").value, 0b00)
+        self.assertEqual(_input(ip, "txdetectrx_in").value, 0)
+        names = [getattr(i, "name", "") for i in ip.items]
+        self.assertNotIn("phystatus_out", names)
+
+        serdes   = self.make_serdes(with_rx_detect=True)
+        fragment = serdes.get_fragment()
+        ip       = _instance(fragment, "gth_usb3_hard8b10b")
+        detector = serdes.gth.rx_detector
+        outputs  = {i.name: i.expr for i in ip.items if isinstance(i, Instance.Output)}
+        self.assertTrue(serdes.rx_detect_capable)
+        self.assertIs(_input(ip, "txpd_in"), detector.txpd)
+        self.assertIs(_input(ip, "txdetectrx_in"), detector.txdetectrx)
+        self.assertEqual(_input(ip, "rxpd_in").value, 0b00) # RX clock kept for PHYSTATUS.
+        self.assertIs(outputs["phystatus_out"], detector.phystatus)
+        self.assertIs(outputs["rxstatus_out"],  detector.rxstatus)
 
     def test_raw_rx(self):
         serdes   = self.make_serdes(with_raw_rx=True)

@@ -15,6 +15,7 @@ from migen.genlib.cdc import PulseSynchronizer, MultiReg
 from migen.genlib.resetsync import AsyncResetSynchronizer
 
 from litex.gen import *
+from litex.gen.genlib.misc import WaitTimer
 
 from litex.soc.interconnect import stream
 
@@ -62,6 +63,13 @@ class USB3SerDes(LiteXModule):
                                              # (ex: rate change).
         self.tx_reinit     = Signal()        # TX re-initialization request of the SerDes itself
                                              # (ex: lane reconfiguration).
+
+        # Receiver detection (USB 3.2 6.11, rx_detect_capable SerDes): far-end receiver termination
+        # seen by the transmitter, in electrical idle.
+        self.rx_detect_capable = False
+        self.rx_detect         = Signal() # i: Detection request, held until rx_detect_done.
+        self.rx_detect_done    = Signal() # o: Detection completed (pulse).
+        self.rx_detect_present = Signal() # o: Far-end receiver present (with rx_detect_done).
 
         self.rx_idle_stretch = 0    # rx_idle stretch (cycles) of the RX idle filter (add_lfps).
         self.xcvr_name       = None # Transceiver submodule name (add_transceiver).
@@ -946,6 +954,114 @@ class GTHTXControl(LiteXModule):
             Cat(self.idle_tx, self.raw_tx, self.bit_tx).eq(events.source.mode)
         )
 
+class GTHRXDetect(LiteXModule):
+    """GTHE4 receiver detection sequence (UG576 "TX Receiver Detect Support", USB 3.2 6.11).
+
+    The transmitter enters P1 (TXPD=2), TXDETECTRX starts the detection, and RXSTATUS is valid in the
+    cycle where PHYSTATUS is high (3: receiver present, 0: absent). The receiver stays in P0: its
+    recovered clock samples PHYSTATUS/RXSTATUS. The transmitter must be in electrical idle.
+
+    UG576 only describes this for PCI Express designs. AMD's simulation model also answers with
+    PCS_PCIE_EN = FALSE, in P1 only: PHYSTATUS 0.4 us after TXDETECTRX, and 1.2 us after each power
+    state change. If PHYSTATUS never comes, the detection ends after timeout_time with present = 0
+    and timed_out = 1.
+    """
+    def __init__(self, sys_clk_freq, power_time=16e-6, timeout_time=100e-6):
+        # sys.
+        self.ready     = Signal() # i: TX/RX resets done and user clocks active.
+        self.request   = Signal() # i: Held until done.
+        self.done      = Signal() # o: Pulse.
+        self.present   = Signal() # o: Result of the last detection.
+        self.timed_out = Signal() # o: No PHYSTATUS in the last detection.
+        # tx.
+        self.txpd       = Signal(2)
+        self.txdetectrx = Signal()
+        # rx.
+        self.phystatus = Signal()
+        self.rxstatus  = Signal(3)
+
+        # # #
+
+        power_down = Signal()
+        detect     = Signal()
+        self.power_timer   = power_timer   = WaitTimer(int(power_time*sys_clk_freq))
+        self.timeout_timer = timeout_timer = WaitTimer(int(timeout_time*sys_clk_freq))
+
+        # Only TXPD[1] changes (P0 <-> P1).
+        power_down_r = Signal()
+        detect_r     = Signal()
+        self.sync += [power_down_r.eq(power_down), detect_r.eq(detect)]
+        self.specials += [
+            MultiReg(power_down_r, self.txpd[1],     "tx"),
+            MultiReg(detect_r,     self.txdetectrx, "tx"),
+        ]
+
+        # First PHYSTATUS of the detection. The power state changes can also pulse PHYSTATUS: ignored
+        # out of the detection.
+        detect_rx  = Signal()
+        seen_rx    = Signal()
+        present_rx = Signal()
+        seen       = Signal()
+        present    = Signal()
+        self.specials += MultiReg(detect_r, detect_rx, "rx")
+        self.sync.rx += If(~detect_rx,
+            seen_rx.eq(0),
+        ).Elif(self.phystatus & ~seen_rx,
+            seen_rx.eq(1),
+            present_rx.eq(self.rxstatus == 0b011),
+        )
+        self.specials += [
+            MultiReg(seen_rx,    seen),
+            MultiReg(present_rx, present),
+        ]
+        seen_d = Signal() # present is stable one cycle after seen.
+        self.sync += seen_d.eq(seen)
+
+        self.fsm = fsm = FSM(reset_state="IDLE")
+        fsm.act("IDLE",
+            If(self.request & self.ready,
+                NextState("POWER-DOWN")
+            )
+        )
+        fsm.act("POWER-DOWN",
+            power_down.eq(1),
+            power_timer.wait.eq(self.ready), # Also after a RX re-initialization in progress.
+            If(power_timer.done & ~seen,
+                NextState("DETECT")
+            )
+        )
+        fsm.act("DETECT",
+            power_down.eq(1),
+            detect.eq(1),
+            timeout_timer.wait.eq(1),
+            If(seen & seen_d,
+                NextValue(self.present,   present),
+                NextValue(self.timed_out, 0),
+                NextState("RELEASE")
+            ).Elif(timeout_timer.done,
+                NextValue(self.present,   0),
+                NextValue(self.timed_out, 1),
+                NextState("RELEASE")
+            )
+        )
+        fsm.act("RELEASE",
+            # TXDETECTRX released in P1.
+            power_down.eq(1),
+            If(~seen | ~self.ready,
+                NextState("POWER-UP")
+            )
+        )
+        fsm.act("POWER-UP",
+            power_timer.wait.eq(1),
+            If(power_timer.done,
+                NextState("DONE")
+            )
+        )
+        fsm.act("DONE",
+            self.done.eq(1),
+            NextState("IDLE")
+        )
+
 class GTH4Hard8b10b(LiteXModule):
     """GTHE4 wrapper around a generated GT Wizard hard 8b/10b IP.
 
@@ -960,9 +1076,12 @@ class GTH4Hard8b10b(LiteXModule):
     with_raw_rx: rx_raw (sys) disables the hard 8b/10b decoder, rx_raw_data (rx) is then the raw
     40-bit words, first received bit in bit 0 (UG576 RX interface). source is not usable meanwhile.
     rx_raw_active is rx_raw in the rx clock domain (to be used there: a single synchronizer).
+
+    with_rx_detect: receiver detection sequencer (rx_detector, GTHRXDetect).
     """
     def __init__(self, sys_clk, sys_clk_freq, refclk, tx_pads, rx_pads,
-        ip_name = GTH_HARD8B10B_IP_NAME, with_lfps_ports=False, with_raw_rx=False):
+        ip_name = GTH_HARD8B10B_IP_NAME, with_lfps_ports=False, with_raw_rx=False,
+        with_rx_detect=False):
         assert sys_clk_freq == 125e6
 
         # SerDes interface (USB3SerDes.add_xcvr_datapath).
@@ -1156,9 +1275,22 @@ class GTH4Hard8b10b(LiteXModule):
                     for i in range(4)])),
             ]
 
+        # Receiver detection.
+        txpd, txdetectrx = 0b00, 0
+        rx_detect_ports  = {}
+        if with_rx_detect:
+            self.rx_detector = rx_detector = GTHRXDetect(sys_clk_freq)
+            self.comb += rx_detector.ready.eq(self.tx_ready & self.rx_ready)
+            txpd, txdetectrx = rx_detector.txpd, rx_detector.txdetectrx
+            rx_detect_ports  = dict(
+                o_phystatus_out = rx_detector.phystatus,
+                o_rxstatus_out  = rx_detector.rxstatus,
+            )
+
         # Generated GT Wizard hard-8b10b IP.
         self.specials += Instance(ip_name,
             **lfps_ports,
+            **rx_detect_ports,
             # User clocks / reset controller.
             i_gtwiz_userclk_tx_reset_in       = userclk_reset,
             i_gtwiz_userclk_rx_reset_in       = userclk_reset,
@@ -1208,11 +1340,11 @@ class GTH4Hard8b10b(LiteXModule):
             i_txctrl0_in                      = txctrl0,
             i_txctrl1_in                      = txctrl1,
             i_txctrl2_in                      = txctrl2,
-            i_txdetectrx_in                   = 0,
+            i_txdetectrx_in                   = txdetectrx,
             i_txdiffctrl_in                   = 0b11000,
             i_txelecidle_in                   = control.idle_tx,
             i_txinhibit_in                    = tx_inhibit,
-            i_txpd_in                         = 0b00,
+            i_txpd_in                         = txpd,
             i_txpdelecidlemode_in             = 1,
             i_txpolarity_in                   = tx_polarity,
             i_txpostcursor_in                 = 0,
@@ -1243,7 +1375,8 @@ class GTHUSB3SerDes(USB3SerDes):
     generated IP must be configured for the same reference clock frequency.
     """
     def __init__(self, platform, sys_clk, sys_clk_freq, refclk_pads, refclk_freq,
-        tx_pads, rx_pads, ip_name=GTH_HARD8B10B_IP_NAME, with_lfps_ports=False, with_raw_rx=False):
+        tx_pads, rx_pads, ip_name=GTH_HARD8B10B_IP_NAME, with_lfps_ports=False, with_raw_rx=False,
+        with_rx_detect=False):
         USB3SerDes.__init__(self)
         assert sys_clk_freq == 125e6
         assert refclk_freq in (125e6, 156.25e6)
@@ -1253,7 +1386,15 @@ class GTHUSB3SerDes(USB3SerDes):
 
         refclk = self.get_refclk(refclk_pads, buffer="IBUFDS_GTE4")
         gth = GTH4Hard8b10b(sys_clk, sys_clk_freq, refclk, tx_pads, rx_pads, ip_name=ip_name,
-            with_lfps_ports=with_lfps_ports, with_raw_rx=with_raw_rx)
+            with_lfps_ports=with_lfps_ports, with_raw_rx=with_raw_rx,
+            with_rx_detect=with_rx_detect)
+        if with_rx_detect:
+            self.rx_detect_capable = True
+            self.comb += [
+                gth.rx_detector.request.eq(self.rx_detect),
+                self.rx_detect_done.eq(gth.rx_detector.done),
+                self.rx_detect_present.eq(gth.rx_detector.present),
+            ]
         self.comb += [
             gth.tx_idle.eq(self.tx_idle),
             gth.tx_polarity.eq(self.tx_polarity),

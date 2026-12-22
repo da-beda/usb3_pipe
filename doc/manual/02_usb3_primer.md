@@ -195,8 +195,9 @@ A healthy link spends almost all its time in U0. Recovery is normal at the exit 
 and rare otherwise. A *Recovery storm*, many Recovery entries per second, usually means a signal
 integrity or clocking problem.
 
-In the project, `USB3LTSSM` (`usb3_pipe/ltssm.py`) implements these states except the Rx.Detect
-family. The transceiver termination stays enabled, and an exit to Rx.Detect restarts the LTSSM at
+In the project, `USB3LTSSM` (`usb3_pipe/ltssm.py`) implements these states. Rx.Detect is optional
+and needs a transceiver that can detect a receiver ([Rx.Detect](#lt-rx-detect)). Without it, the
+transceiver termination stays enabled, and an exit to Rx.Detect restarts the LTSSM at
 Polling.Entry after a short delay. SS.Inactive also ends after 12 ms of quiet with such a
 restart, so the device retrains even without a Warm Reset ([Link training](#link-training)).
 

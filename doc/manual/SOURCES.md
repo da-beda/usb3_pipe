@@ -12,7 +12,7 @@ maintainer knows what to update when the code changes.
 | 2 LFPS | `usb3_pipe/lfps.py` (timings, module docstring: SCD1/SCD2, LBPM) |
 | 2 Coding, scrambling | `usb3_pipe/common.py` (symbols, TS1/TS2/TSEQ), `usb3_pipe/scrambling.py` (polynomials), `usb3_pipe/datapath.py` (SKP interval), `usb3_pipe/coding.py` |
 | 2 Training | `usb3_pipe/training.py` (65536 TSEQ), `usb3_pipe/core.py` (idle handshake), `usb3_pipe/common.py` (link configuration bits, TS1_INV) |
-| 2 LTSSM, power states | `usb3_pipe/ltssm.py` (states, Rx.Detect not modelled), `usb3_core/link.py` docstring (LPM) |
+| 2 LTSSM, power states | `usb3_pipe/ltssm.py` (states, optional Rx.Detect), `usb3_core/link.py` docstring (LPM) |
 | 2 Packets, link layer | `usb3_core/common.py` (framing, link commands, packet and TP types), `usb3_core/link.py` (header buffers, LUP period, Type 1/Type 2), `usb3_pipe/crc.py` |
 | 2 Protocol layer, enumeration | `usb3_core/protocol.py`, `bulk.py`, `iso.py`, `control.py`, `descriptors.py` docstrings |
 | 3 At a glance, overview, modules | `usb3_pipe/*.py` module docstrings, `README.md` (hardware status) |

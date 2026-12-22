@@ -17,7 +17,8 @@ describes how the PHY implements them.
 | SuperSpeedPlus Polling  | `SSPPolling` (`usb3_pipe/ltssm.py`), SCD and LBPM                  |
 | States                  | Polling, U0, Recovery, U1, U2, U3, Hot Reset, Warm Reset, Compliance, Loopback, eSS.Inactive |
 | Timers                  | Specification values, divided by `timer_scale` in simulation       |
-| Not modelled            | Rx.Detect (receiver detection), electrical parameters              |
+| Optional                | Rx.Detect (receiver detection), with `with_rx_detect`              |
+| Not modelled            | Electrical parameters                                              |
 
 ## LFPS {#lt-lfps}
 
@@ -248,9 +249,20 @@ eSS.Inactive is the state of a failed link. The PHY stays quiet for 12 ms, then 
 and retrains. In the specification, a port leaves this state only on a Warm Reset or on a
 disconnect, which it checks every 12 ms; the PHY cannot see a disconnect, so it retrains instead.
 
-The PHY does not model Rx.Detect, the detection of a receiver termination on the cable. The
-transient state Polling.ExitToRxDetect waits 64 cycles and restarts Polling. It also triggers the
-transceiver receiver reset of [Resets](#phy-resets).
+By default the PHY does not look for a receiver termination on the cable. The transient state
+Polling.ExitToRxDetect waits 64 cycles and restarts Polling. It also triggers the transceiver
+receiver reset of [Resets](#phy-resets).
+
+### Receiver detection {#lt-rx-detect}
+
+With `with_rx_detect=True`, `USB3PHY` starts in Rx.Detect.Active and asks the transceiver to look
+for a receiver. If it finds one, the LTSSM goes to Polling. If not, it waits 12 ms in
+Rx.Detect.Quiet and tries again. Polling.ExitToRxDetect then also leads to Rx.Detect.Active.
+
+Only the UltraScale+ GTH wrapper can do this today. `GTHRXDetect` (`usb3_pipe/serdes.py`) puts
+the transmitter in P1, raises `TXDETECTRX` and reads `RXSTATUS` when `PHYSTATUS` is high. If no
+answer comes within 100 us, it reports no receiver and sets `timed_out`. The option needs a
+single lane and does not work with `pipe_cd`.
 
 ### Loopback and Compliance {#lt-test-modes}
 
@@ -288,8 +300,10 @@ only in simulation.
 The LTSSM leaves out parts of the specification that an FPGA device does not need. The list below
 gives them.
 
-- Rx.Detect is not modelled: Polling.ExitToRxDetect restarts the training at once, and
-  eSS.Inactive retrains after its 12 ms quiet period instead of waiting for a Warm Reset.
+- Without `with_rx_detect`, Polling.ExitToRxDetect restarts the training at once.
+- With it, a peripheral keeps trying every 12 ms. The specification sends it to eSS.Disabled after
+  eight failed detections, to fall back to USB 2.0.
+- eSS.Inactive retrains after its 12 ms quiet period instead of waiting for a Warm Reset.
 - In U1, U2 and U3, a Polling.LFPS from the partner means it restarted: the LTSSM goes to
   Polling.Entry.
 - The TS2 flags and the Idle handshake are handled by the PIPE, not by the LTSSM.

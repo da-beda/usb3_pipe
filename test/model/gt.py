@@ -26,8 +26,10 @@ class GTModel(USB3SerDes):
     RX words are driven on source (the GT ignores back-pressure: one received word per cycle). The
     controls (enable, tx_*, rx_align/rx_polarity/rx_reset) are only observed, ready is always 1 and
     rx_errors is held at 1 (no decode errors model: Warm Reset LFPS detected on the electrical idle
-    only)."""
-    def __init__(self, tx_ready=True):
+    only).
+
+    rx_detect_cycles: receiver detection model (rx_present: far-end receiver termination)."""
+    def __init__(self, tx_ready=True, rx_detect_cycles=None):
         USB3SerDes.__init__(self)
         self.ready     = Signal(reset=1) # o
         self.rx_errors = Signal(reset=1) # o
@@ -36,6 +38,20 @@ class GTModel(USB3SerDes):
 
         if tx_ready:
             self.comb += self.sink.ready.eq(1)
+
+        if rx_detect_cycles is not None:
+            self.rx_detect_capable = True
+            self.rx_present        = Signal()
+            count = Signal(max=rx_detect_cycles + 1)
+            self.comb += [
+                self.rx_detect_done.eq(count == rx_detect_cycles),
+                self.rx_detect_present.eq(self.rx_present),
+            ]
+            self.sync += If(self.rx_detect & ~self.rx_detect_done,
+                count.eq(count + 1)
+            ).Else(
+                count.eq(0)
+            )
 
 def wire_monitor(gt, n):
     """Record n words transmitted on the wire (last word repeated when not valid), starting from the
