@@ -26,7 +26,9 @@ class FakeGTH:
         self.rx_bufstatus = Signal(3)
 
 class FakeSerDes(LiteXModule):
-    def __init__(self):
+    """delay: loopback latency, with a transceiver that repeats its last word when sink is not valid
+    (0: direct loopback)."""
+    def __init__(self, delay=0):
         self.xcvr_name = "gth"
         self.gth = FakeGTH()
         self.sink   = stream.Endpoint([("data", 32), ("ctrl", 4)])
@@ -38,6 +40,19 @@ class FakeSerDes(LiteXModule):
             setattr(self, name, Signal(name=name))
         self.tx_pattern = Signal(20)
         # Loopback for the bring-up PRBS test.
+        if delay:
+            word = Signal(36)
+            self.sync += If(self.sink.valid, word.eq(Cat(self.sink.data, self.sink.ctrl)))
+            for _ in range(delay - 1):
+                word_d = Signal(36)
+                self.sync += word_d.eq(word)
+                word = word_d
+            self.comb += [
+                self.source.valid.eq(1),
+                Cat(self.source.data, self.source.ctrl).eq(word),
+                self.sink.ready.eq(1),
+            ]
+            return
         self.comb += [
             self.source.valid.eq(self.sink.valid),
             self.source.data.eq(self.sink.data),
@@ -46,8 +61,8 @@ class FakeSerDes(LiteXModule):
         ]
 
 class DUT(LiteXModule):
-    def __init__(self):
-        self.serdes = FakeSerDes()
+    def __init__(self, delay=0):
+        self.serdes = FakeSerDes(delay)
         self.submodules.bringup = GTHBringup(self.serdes, 125e6)
 
 class TestGTHBringup(unittest.TestCase):
@@ -173,6 +188,50 @@ class TestGTHBringup(unittest.TestCase):
             self.assertEqual((yield br._prbs_rx_words.status), 0)
 
         run_simulation(dut, [generator()])
+
+    def test_prbs_restart_on_start_marker(self):
+        # Generator stopped on a packet start marker: the transceiver repeats it, and the ones still
+        # in flight at the restart are errors, unless COMs are sent before (run_gate1).
+        def restart_errors(com):
+            dut    = DUT(delay=30)
+            br     = dut.bringup
+            result = []
+
+            def generator():
+                # Find a start marker (same packets after each enable), then stop on it.
+                yield br._prbs_enable.storage.eq(1)
+                cycles = 0
+                while cycles < 100 or not (yield dut.serdes.sink.first):
+                    yield
+                    cycles += 1
+                yield br._prbs_enable.storage.eq(0)
+                for _ in range(100):
+                    yield
+                yield br._prbs_enable.storage.eq(1)
+                for _ in range(cycles - 1):
+                    yield
+                yield br._prbs_enable.storage.eq(0)
+                yield
+                self.assertEqual((yield dut.serdes.sink.first), 1)
+                for _ in range(100):
+                    yield
+                yield br._com_enable.storage.eq(com)
+                for _ in range(10):
+                    yield
+                yield br._com_enable.storage.eq(0)
+                for _ in range(100):
+                    yield
+                yield br._prbs_enable.storage.eq(1)
+                for _ in range(400):
+                    yield
+                self.assertGreater((yield br._prbs_rx_packets.status), 0)
+                result.append((yield br._prbs_rx_errors.status))
+
+            run_simulation(dut, [generator()])
+            return result[0]
+
+        self.assertGreater(restart_errors(com=0), 0)
+        self.assertEqual(restart_errors(com=1), 0)
 
     def test_com_pattern_and_rx_history(self):
         dut = DUT()

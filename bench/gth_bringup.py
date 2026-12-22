@@ -287,6 +287,11 @@ def run_gate1(client, args):
     client.set_control("prbs_enable", 1)
     time.sleep(0.2)
     client.set_control("prbs_enable", 0)
+    # The transceiver repeats a stale word while the generator is off. A repeated start marker still
+    # in flight when the checker restarts counts as errors (~1 restart in 26): replace it with COMs.
+    client.set_control("com_enable", 1)
+    time.sleep(args.com_ms / 1000.0)
+    client.set_control("com_enable", 0)
     time.sleep(0.05)
     client.set_control("prbs_enable", 1)
     time.sleep(args.wait)

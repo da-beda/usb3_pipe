@@ -36,7 +36,7 @@ def add_remote_args(parser, csr_csv=DEFAULT_CSR_CSV, csr_csv_help="CSR configura
 def open_remote(args):
     """Open a RemoteClient on the litex_server/CSR file from the add_remote_args arguments."""
     from litex import RemoteClient
-    bus = RemoteClient(host=args.host, port=args.port, csr_csv=args.csr_csv)
+    bus = RemoteClient(host=args.host, port=args.port, csr_csv=args.csr_csv, raise_on_timeout=True)
     bus.open()
     return bus
 
