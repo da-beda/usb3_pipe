@@ -1367,16 +1367,52 @@ class GTH4Hard8b10b(LiteXModule):
         # Sink/source already exist (decoded 32-bit data + 4-bit ctrl), nothing to do.
         pass
 
+class GTHSelfTest(LiteXModule):
+    """Link training without a partner (GTHUSB3SerDes with_self_test).
+
+    With enable set, the own transmit electrical idle replaces the one of the idle detector and each
+    receiver detection finds a receiver at once. Without, both pass (rx_idle 3 cycles later).
+    """
+    def __init__(self, detector=None):
+        self.enable      = Signal()        # i: Change it only with the PHY in reset.
+        self.tx_idle     = Signal()        # i
+        self.rx_elecidle = Signal(reset=1) # i: Asynchronous.
+        self.rx_idle     = Signal(reset=1) # o
+        # Receiver detection, as GTHRXDetect.
+        self.request = Signal()
+        self.done    = Signal()
+        self.present = Signal()
+
+        # # #
+
+        rx_elecidle = Signal(reset=1)
+        self.specials += MultiReg(self.rx_elecidle, rx_elecidle, reset=1)
+        self.sync += self.rx_idle.eq(Mux(self.enable, self.tx_idle, rx_elecidle))
+        if detector is not None:
+            self.comb += If(self.enable,
+                self.done.eq(self.request),
+                self.present.eq(1),
+            ).Else(
+                detector.request.eq(self.request),
+                self.done.eq(detector.done),
+                self.present.eq(detector.present),
+            )
+
 class GTHUSB3SerDes(USB3SerDes):
     """UltraScale+ GTH USB3 SerDes using a GT Wizard hard 8b/10b IP (32-bit user / 40-bit
     internal, 125MHz user clocks). The generated IP module `ip_name` must be added to the
     platform as an IP/XCI and its helper resets/calibration/powergood are handled by the IP.
     refclk_freq: 125MHz (FMC GBTCLK0_M2C) or 156.25MHz (ZCU104 onboard MGTREFCLK1_226); the
     generated IP must be configured for the same reference clock frequency.
+
+    with_self_test: link training without a partner. With self_test set, rx_idle follows the own
+    tx_idle and the receiver detection always finds a receiver: the LTSSM then trains with its own
+    transmitter, with the data looped in the transceiver (gth.loopback, a near-end loopback carries
+    no LFPS) or on the board. The idle detector and the receiver detection are not tested.
     """
     def __init__(self, platform, sys_clk, sys_clk_freq, refclk_pads, refclk_freq,
         tx_pads, rx_pads, ip_name=GTH_HARD8B10B_IP_NAME, with_lfps_ports=False, with_raw_rx=False,
-        with_rx_detect=False):
+        with_rx_detect=False, with_self_test=False):
         USB3SerDes.__init__(self)
         assert sys_clk_freq == 125e6
         assert refclk_freq in (125e6, 156.25e6)
@@ -1388,12 +1424,24 @@ class GTHUSB3SerDes(USB3SerDes):
         gth = GTH4Hard8b10b(sys_clk, sys_clk_freq, refclk, tx_pads, rx_pads, ip_name=ip_name,
             with_lfps_ports=with_lfps_ports, with_raw_rx=with_raw_rx,
             with_rx_detect=with_rx_detect)
+        rx_idle  = gth.rx_idle
+        detector = gth.rx_detector if with_rx_detect else None
+        if with_self_test:
+            self.self_test_control = control = GTHSelfTest(detector)
+            self.self_test = control.enable
+            self.comb += [
+                control.tx_idle.eq(self.tx_idle),
+                control.rx_elecidle.eq(gth.rx_idle),
+            ]
+            rx_idle = control.rx_idle
+            if with_rx_detect:
+                detector = control
         if with_rx_detect:
             self.rx_detect_capable = True
             self.comb += [
-                gth.rx_detector.request.eq(self.rx_detect),
-                self.rx_detect_done.eq(gth.rx_detector.done),
-                self.rx_detect_present.eq(gth.rx_detector.present),
+                detector.request.eq(self.rx_detect),
+                self.rx_detect_done.eq(detector.done),
+                self.rx_detect_present.eq(detector.present),
             ]
         self.comb += [
             gth.tx_idle.eq(self.tx_idle),
@@ -1401,7 +1449,7 @@ class GTHUSB3SerDes(USB3SerDes):
             gth.rx_polarity.eq(self.rx_polarity),
         ]
         self.add_xcvr_datapath("gth", gth, data_width=40)
-        self.add_lfps(gth, gth.rx_idle)
+        self.add_lfps(gth, rx_idle)
         self.add_timing_constraints(platform, sys_clk, gth)
 
 # Lattice ECP5 USB3 Serializer/Deserializer --------------------------------------------------------

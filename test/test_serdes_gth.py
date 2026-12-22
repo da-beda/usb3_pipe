@@ -6,6 +6,8 @@
 
 import unittest
 
+from itertools import product
+
 from migen import *
 from migen.fhdl.specials import Instance
 from migen.genlib.cdc import MultiReg
@@ -21,7 +23,7 @@ from usb3_pipe.datapath import RXErrorSubstitution
 from usb3_pipe        import GTHUSB3SerDes, USB3PHY
 from usb3_pipe.debug  import USB3PHYDebug, USB3SerDesDebug
 from usb3_pipe.gth_bringup import GTHBringup
-from usb3_pipe.serdes import GTH4Hard8b10b, GTHRXDetect, GTHTXControl
+from usb3_pipe.serdes import GTH4Hard8b10b, GTHRXDetect, GTHSelfTest, GTHTXControl
 
 # Helpers ------------------------------------------------------------------------------------------
 
@@ -236,6 +238,31 @@ class TestGTHRXDetect(unittest.TestCase):
         self.assertEqual(results[0][:2], (1, 0))
         self.assertGreater(results[0][2], 200 + 60)
 
+class TestGTHSelfTest(unittest.TestCase):
+    def test_idle_and_detection(self):
+        class Detector(Module):
+            def __init__(self):
+                self.request, self.done, self.present = Signal(), Signal(), Signal()
+        dut = Module()
+        dut.submodules.detector = detector = Detector()
+        dut.submodules.control  = control  = GTHSelfTest(detector)
+        def generator():
+            for enable, tx_idle, elecidle, request in product([0, 1], repeat=4):
+                yield control.enable.eq(enable)
+                yield control.tx_idle.eq(tx_idle)
+                yield control.rx_elecidle.eq(elecidle)
+                yield control.request.eq(request)
+                for answer in [0, 1]:
+                    yield detector.done.eq(answer)
+                    yield detector.present.eq(answer)
+                    for _ in range(5):
+                        yield
+                    self.assertEqual((yield control.rx_idle), tx_idle if enable else elecidle)
+                    self.assertEqual((yield detector.request), request and not enable)
+                    self.assertEqual((yield control.done), request if enable else answer)
+                    self.assertEqual((yield control.present), 1 if enable else answer)
+        run_simulation(dut, generator())
+
 class TestGTHUSB3SerDes(unittest.TestCase):
     def make_serdes(self, **kwargs):
         platform = XilinxUSPPlatform("xczu7ev-ffvc1156-2-e", io=[])
@@ -292,6 +319,18 @@ class TestGTHUSB3SerDes(unittest.TestCase):
         self.assertEqual(_input(ip, "rxpd_in").value, 0b00) # RX clock kept for PHYSTATUS.
         self.assertIs(outputs["phystatus_out"], detector.phystatus)
         self.assertIs(outputs["rxstatus_out"],  detector.rxstatus)
+
+    def test_self_test(self):
+        # Off by default. With it, the idle filter and the detection go through its control.
+        self.assertFalse(hasattr(self.make_serdes(with_rx_detect=True), "self_test"))
+        serdes   = self.make_serdes(with_rx_detect=True, with_self_test=True)
+        fragment = serdes.get_fragment()
+        control  = serdes.self_test_control
+        self.assertIs(serdes.self_test, control.enable)
+        sources = [s.i for s in fragment.specials if isinstance(s, MultiReg)]
+        self.assertTrue(any(i is control.rx_elecidle for i in sources))
+        self.assertTrue(any(i is control.rx_idle for i in sources))
+        self.assertFalse(any(i is serdes.gth.rx_idle for i in sources))
 
     def test_raw_rx(self):
         serdes   = self.make_serdes(with_raw_rx=True)

@@ -137,8 +137,8 @@ def default_gth_ip_xci(onboard_refclk=False, lfps_ports=False):
 
 class USB3SoC(USB3BaseSoC):
     def __init__(self, platform, xci=None, bringup=False, lfps_ports=False, cp0=False,
-        rx_detect=False, with_analyzer=False, analyzer_group="link", analyzer_csv="analyzer.csv",
-        usb3_kwargs={}, **kwargs):
+        rx_detect=False, self_test=False, with_analyzer=False, analyzer_group="link",
+        analyzer_csv="analyzer.csv", usb3_kwargs={}, **kwargs):
         sys_clk_freq = int(125e6)
         onboard_refclk = getattr(platform, "onboard_refclk", False)
         refclk_freq = 156.25e6 if onboard_refclk else 125e6
@@ -167,7 +167,8 @@ class USB3SoC(USB3BaseSoC):
             rx_pads      = platform.request("usb3_rx"),
             with_lfps_ports = lfps_ports,
             with_raw_rx     = cp0,
-            with_rx_detect  = rx_detect)
+            with_rx_detect  = rx_detect,
+            with_self_test  = self_test)
         self.usb3_serdes = usb3_serdes
 
         # Bring-up (SerDes-only) mode -------------------------------------------------------------
@@ -218,10 +219,15 @@ def main():
         help="Compliance pattern CP0 checker/generator (with --bringup).")
     parser.add_argument("--rx-detect", action="store_true",
         help="GTH receiver detection: Rx.Detect before the training, on request with --bringup.")
+    parser.add_argument("--self-test", action="store_true",
+        help="Link training without a partner on request (with --with-serdes-debug, "
+             "bench/gth_self_test.py).")
     usb3_soc_args(parser, output_dir="build/zcu104", with_uartbone=True)
     args = parser.parse_args()
     if (args.lfps_ports or args.cp0) and not args.bringup:
         parser.error("--lfps-ports/--cp0 require --bringup.")
+    if args.self_test and (args.bringup or not args.with_serdes_debug):
+        parser.error("--self-test requires --with-serdes-debug, without --bringup.")
     if args.bringup and args.output_dir == "build/zcu104":
         args.output_dir = ("build/zcu104_bringup_onboard" if args.onboard_refclk
             else "build/zcu104_bringup")
@@ -256,6 +262,7 @@ def main():
         soc = USB3SoC(platform,
             xci       = args.xci,
             rx_detect = args.rx_detect,
+            self_test = args.self_test,
             **argdict)
     usb3_soc_build(parser, args, soc)
 

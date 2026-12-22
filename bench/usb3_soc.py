@@ -468,6 +468,10 @@ def add_usb3_device(soc, serdes, leds=[], leds_inverted=False,
             max_burst=max_burst, with_trace=with_trace, bulk_in_idle_cycles=bulk_in_idle_cycles)
     else:
         soc.comb += usb3_phy.source.ready.eq(1)
+        if with_debug:
+            # No Link Layer to ask for a Recovery: on request (write).
+            soc.usb3_recovery = CSR()
+            soc.comb += usb3_phy.directed_recovery.eq(soc.usb3_recovery.re)
 
     # Gen 2 bring-up debug (after the core: Link Layer probes). With phy_cd (slow fabrics): Gen 2
     # capability/status only.

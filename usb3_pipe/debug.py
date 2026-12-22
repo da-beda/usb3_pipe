@@ -402,6 +402,7 @@ class USB3SerDesDebug(LiteXModule):
     - TX polarity / TX inhibit controls (TX inhibit can be restricted to an LTSSM state, ex to
       isolate the partner's signal from crosstalk during training).
     - Transceiver loopback control (0b010: Near-End PMA).
+    - Self test control (GTHUSB3SerDes with_self_test only): link training without a partner.
     - TX/RX clocks frequency meters (100ms period): the RX clock is the recovered clock, its offset
       vs the TX clock shows the CDR frequency tracking of the partner (SSC: 0/-5000ppm).
     - RX vs TX clocks phase (rx_tx_phase, sys clock domain, for LiteScope): its slope is the
@@ -433,6 +434,10 @@ class USB3SerDesDebug(LiteXModule):
             gt.tx_inhibit.eq(self._tx_inhibit.storage | tx_inhibit_state),
             gt.loopback.eq(self._loopback.storage),
         ]
+        if hasattr(serdes, "self_test"):
+            self._self_test = CSRStorage(description="Train with the own transmitter: own "
+                "electrical idle and receiver always present (change with the PHY in reset).")
+            self.comb += serdes.self_test.eq(self._self_test.storage)
 
         # DRP access (selected on the transceiver DRP mux during the accesses, the mux default is
         # the transceiver RX initialization on GTP, gt.drp is the only interface on GTY).

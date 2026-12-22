@@ -57,7 +57,7 @@ class USB3DebugClient:
     def __init__(self, bus, name="usb3_debug"):
         self.bus    = bus
         self.name   = name
-        self.states = {v: k for k, v in get_ltssm_states().items()}
+        self.states = {v: k for k, v in get_ltssm_states(with_rx_detect=True).items()}
 
     def reg(self, name):
         return getattr(self.bus.regs, f"{self.name}_{name}")

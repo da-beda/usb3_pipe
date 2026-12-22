@@ -123,9 +123,10 @@ def get_config(core_config):
 
 # LTSSM States -------------------------------------------------------------------------------------
 
-def get_ltssm_states():
-    """Return the LTSSM states encoding of the ltssm_state port ({state name: value})."""
-    ltssm = USB3LTSSM(sys_clk_freq=125e6)
+def get_ltssm_states(with_rx_detect=False):
+    """Return the LTSSM states encoding of the ltssm_state port ({state name: value}), with_rx_detect
+    adds the Rx.Detect states (the others keep their values)."""
+    ltssm = USB3LTSSM(sys_clk_freq=125e6, with_rx_detect=with_rx_detect)
     ltssm.finalize()
     return ltssm.fsm.encoding
 

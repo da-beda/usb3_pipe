@@ -264,6 +264,30 @@ the transmitter in P1, raises `TXDETECTRX` and reads `RXSTATUS` when `PHYSTATUS`
 answer comes within 100 us, it reports no receiver and sets `timed_out`. The option needs a
 single lane and does not work with `pipe_cd`.
 
+### Training without a partner {#lt-self-test}
+
+The GTH wrapper can train the link with its own transmitter, to test the PHY on a board with
+nothing connected. With `with_self_test=True`, `GTHUSB3SerDes` has a `self_test` input: when set,
+`rx_idle` follows the transmitter's own electrical idle, so the LTSSM receives the LFPS it sends,
+and each receiver detection finds a receiver at once. The data goes through the near-end PMA
+loopback of the transceiver, which carries no LFPS. The analog idle detector, the receiver detection
+and the cable are therefore not tested.
+
+`bench/zcu104.py --self-test` adds it as a register, and `bench/gth_self_test.py` runs these checks.
+On a ZCU104 with nothing connected (Vivado 2025.2), all of them passed on 22 December 2026:
+
+| Command | Check | Result |
+|---|---|---|
+| `train` | PHY reset to U0 through every Polling state | 100 of 100, 4.4 ms each |
+| `hold` | U0 without Recovery or receive error | 10 minutes |
+| `recover` | Recovery on request and back to U0 | 100 of 100, about 3 us each |
+| `rx-reset` | Receiver reset in U0 | 20 of 20, back in U0 after 204 ms |
+| `open` | Self test off | Stays in Rx.Detect |
+
+The image has no Link Layer, so a register asks for the Recovery. After a receiver reset in U0, no
+COM aligns the receiver again. The LTSSM takes its errors for a Warm Reset after 25 ms, stays there
+for 200 ms and trains again. With a Link Layer, the missing link commands start a Recovery first.
+
 ### Loopback and Compliance {#lt-test-modes}
 
 Loopback and Compliance are test modes. In Loopback, the PHY sends back what it receives; it is
