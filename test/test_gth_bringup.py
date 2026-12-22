@@ -10,10 +10,11 @@ from migen import *
 
 from litex.gen import LiteXModule
 from litex.gen.sim import run_simulation
+from litex.soc.cores.code_8b10b import Encoder
 from litex.soc.interconnect import stream
 
 from usb3_pipe.gth_bringup import (GTHBringup, evaluate_gate0, evaluate_gate1_pattern,
-    evaluate_gate1_loopback, lfps_burst_parameters, oob_sweep_plan, OOB_SWEEP_STEPS)
+    evaluate_gate1_loopback, evaluate_cp0, lfps_burst_parameters, oob_sweep_plan, OOB_SWEEP_STEPS)
 
 class FakeGTH:
     def __init__(self):
@@ -189,6 +190,86 @@ class TestGTHBringup(unittest.TestCase):
             self.assertEqual((yield br._rx_lfps_reset_events.status), 0)
 
         run_simulation(dut, [generator()])
+
+    def test_cp0_loopback(self):
+        # CP0 generator to checker through an 8b/10b encoder, 13 bits of latency and an inversion.
+        self.assertFalse(hasattr(DUT().bringup, "_cp0_rx"))
+        class CP0DUT(LiteXModule):
+            def __init__(self):
+                self.serdes  = FakeSerDes()
+                self.serdes.tx_skp_enable = Signal()
+                gt = self.serdes.gth
+                gt.rx_raw      = Signal()
+                gt.rx_raw_data = Signal(40)
+                self.bringup = GTHBringup(self.serdes, 125e6)
+                self.encoder = encoder = Encoder(4, lsb_first=True)
+                line, line_d = Signal(40), Signal(40)
+                self.flip = Signal(40)
+                for i in range(4):
+                    self.comb += [
+                        encoder.d[i].eq(self.serdes.sink.data[8*i:8*(i+1)]),
+                        encoder.k[i].eq(self.serdes.sink.ctrl[i]),
+                        line[10*i:10*(i+1)].eq(encoder.output[i]),
+                    ]
+                self.sync += line_d.eq(line)
+                self.comb += gt.rx_raw_data.eq(~Cat(line_d, line)[27:67] ^ self.flip)
+        dut = CP0DUT()
+        br  = dut.bringup
+
+        def status():
+            values = {}
+            for name in ["locked", "inverted", "offset"]:
+                values[name] = (yield getattr(br._cp0_status.fields, name))
+            for name in ["words", "errors", "error_words", "losses"]:
+                values[name] = (yield getattr(br, f"_cp0_{name}").status)
+            return values
+
+        def clear():
+            yield br._clear.re.eq(1)
+            yield
+            yield br._clear.re.eq(0)
+            for _ in range(40):
+                yield
+
+        def generator():
+            yield br._rx_align.storage.eq(1)
+            yield br._cp0_rx.storage.eq(1)
+            yield br._com_enable.storage.eq(1)
+            for _ in range(20):
+                yield
+            self.assertEqual((yield dut.serdes.gth.rx_raw), 1)
+            self.assertEqual((yield dut.serdes.rx_align), 0)
+            yield br._cp0_tx.storage.eq(1)
+            yield
+            yield
+            self.assertEqual((yield dut.serdes.tx_skp_enable), 0)
+            for _ in range(400):
+                yield
+            yield from clear()
+            first = yield from status()
+            for _ in range(300):
+                yield
+            last = yield from status()
+            self.assertEqual((last["inverted"], last["offset"]), (1, 3))
+            self.assertTrue(evaluate_cp0(first, last, min_words=100)["pass"])
+            # A line error, then another pattern (COMs).
+            yield dut.flip.eq(1 << 17)
+            yield
+            yield dut.flip.eq(0)
+            for _ in range(60):
+                yield
+            last = yield from status()
+            self.assertEqual((last["errors"], last["losses"]), (1, 0))
+            self.assertFalse(evaluate_cp0(first, last, min_words=100)["pass"])
+            yield br._cp0_tx.storage.eq(0)
+            for _ in range(200):
+                yield
+            self.assertEqual((yield from status())["losses"], 1)
+            yield from clear()
+            stopped = yield from status()
+            self.assertEqual((stopped["locked"], stopped["words"]), (0, 0))
+
+        run_simulation(dut, [generator()], clocks={"sys": 8, "rx": 8})
 
     def test_prbs_loopback(self):
         dut = DUT()

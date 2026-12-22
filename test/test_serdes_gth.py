@@ -196,6 +196,17 @@ class TestGTHUSB3SerDes(unittest.TestCase):
             self.assertEqual(len([s for s in fragment.specials
                 if isinstance(s, MultiReg) and s.i is flag.cd.rst]), 1)
 
+    def test_raw_rx(self):
+        serdes   = self.make_serdes(with_raw_rx=True)
+        fragment = serdes.get_fragment()
+        ip       = _instance(fragment, "gth_usb3_hard8b10b")
+        # Decoder on by default, its enable synchronized to the RX clock.
+        self.assertEqual(_input(ip, "rx8b10ben_in").reset.value, 1)
+        crossing, = [s for s in fragment.specials
+            if isinstance(s, MultiReg) and s.i is serdes.gth.rx_raw]
+        self.assertEqual(crossing.odomain, "rx")
+        self.assertEqual(len(serdes.gth.rx_raw_data), 40)
+
     def test_elaboration_and_ip_connection(self):
         serdes = self.make_serdes()
         fragment = serdes.get_fragment()

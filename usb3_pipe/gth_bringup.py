@@ -12,13 +12,15 @@ testing and sys-clock RX electrical-idle/error counters for LFPS characterizatio
 """
 
 from migen import *
-from migen.genlib.cdc import MultiReg
+from migen.genlib.cdc import BusSynchronizer, MultiReg, PulseSynchronizer
 
 from litex.gen import *
 
 from litex.soc.interconnect.csr import CSR, CSRField, CSRStorage, CSRStatus
 
-from usb3_pipe.prbs import PRBSPacketGenerator, PRBSPacketChecker
+from usb3_pipe.compliance import CP0Checker
+from usb3_pipe.prbs       import PRBSPacketGenerator, PRBSPacketChecker
+from usb3_pipe.scrambling import ScramblerUnit
 
 class GTHBringup(LiteXModule):
     """GTH SerDes bring-up module (serdes-only target, no USB3PHY/LTSSM required)."""
@@ -221,6 +223,59 @@ class GTHBringup(LiteXModule):
                     )
                 ]
 
+        # Compliance pattern CP0 (GTHUSB3SerDes with_raw_rx only): checker on the raw RX words, TX
+        # generator for a loopback self-test.
+        with_cp0  = hasattr(gt, "rx_raw_data")
+        cp0_tx    = Signal()
+        cp0_rx    = Signal()
+        cp0_value = Signal(32)
+        if with_cp0:
+            self._cp0_tx = CSRStorage(1, description="Send CP0 (scrambled D0.0, no SKP).")
+            self._cp0_rx = CSRStorage(1, description="Check CP0: 8b/10b decoder and comma "
+                                                     "alignment disabled.")
+            self._cp0_status = CSRStatus(fields=[
+                CSRField("locked",   size=1, offset=0, description="CP0 found."),
+                CSRField("inverted", size=1, offset=1, description="Polarity inversion found."),
+                CSRField("offset",   size=4, offset=4, description="Bit alignment found."),
+            ])
+            self.comb += [
+                cp0_tx.eq(self._cp0_tx.storage),
+                cp0_rx.eq(self._cp0_rx.storage),
+                gt.rx_raw.eq(cp0_rx),
+                serdes.tx_skp_enable.eq(~cp0_tx),
+            ]
+            self.cp0_unit = cp0_unit = ScramblerUnit(with_skp=False, with_com=False)
+            self.comb += [
+                cp0_unit.reset.eq(~cp0_tx),
+                cp0_unit.ce.eq(serdes.sink.ready),
+                cp0_value.eq(cp0_unit.value),
+            ]
+            self.cp0_checker = cp0_checker = ClockDomainsRenamer("rx")(CP0Checker())
+            self.cp0_clear   = cp0_clear   = PulseSynchronizer("sys", "rx")
+            self.specials += [
+                MultiReg(cp0_rx,               cp0_checker.enable, "rx"),
+                MultiReg(cp0_checker.locked,   self._cp0_status.fields.locked),
+                MultiReg(cp0_checker.inverted, self._cp0_status.fields.inverted),
+                MultiReg(cp0_checker.offset,   self._cp0_status.fields.offset),
+            ]
+            self.comb += [
+                cp0_clear.i.eq(self._clear.re),
+                cp0_checker.clear.eq(cp0_clear.o),
+                cp0_checker.data.eq(gt.rx_raw_data),
+            ]
+            for name, description in [
+                ("words",       "CP0 words (4 symbols) checked."),
+                ("errors",      "CP0 symbols with errors."),
+                ("error_words", "CP0 words with errors."),
+                ("losses",      "CP0 losses of lock."),
+            ]:
+                value = getattr(cp0_checker, name)
+                csr   = CSRStatus(len(value), name=f"cp0_{name}", description=description)
+                sync  = BusSynchronizer(len(value), "rx", "sys")
+                self.submodules += sync
+                self.comb += [sync.i.eq(value), csr.status.eq(sync.o)]
+                setattr(self, f"_cp0_{name}", csr)
+
         # LFPS forced square wave (3 sys cycles per half-period = ~20.8MHz at 125MHz).
         lfps_clk = Signal()
         lfps_cnt = Signal(max=3)
@@ -242,7 +297,8 @@ class GTHBringup(LiteXModule):
             serdes.tx_lfps.eq(self._lfps_tx.storage),
             serdes.tx_pattern.eq(Mux(self._lfps_tx.storage,
                 Replicate(lfps_clk, 20), Constant(0, 20))),
-            serdes.rx_align.eq(self._rx_align.storage),
+            serdes.rx_align.eq((self._rx_align.storage & ~cp0_rx) if with_cp0 else
+                self._rx_align.storage),
             serdes.rx_polarity.eq(self._rx_polarity.storage),
             serdes.rx_reset.eq(self._rx_reset.storage),
             gt.rx_cdrhold.eq(self._rx_cdrhold.storage & gt.rx_idle),
@@ -255,6 +311,20 @@ class GTHBringup(LiteXModule):
         prbs_enable = self._prbs_enable.storage
         pattern_enable = self._pattern_enable.storage
         com_enable = self._com_enable.storage
+
+        # CP0 takes the place of the other TX patterns.
+        tx_valid = serdes.sink.valid
+        tx_data  = serdes.sink.data
+        tx_ctrl  = serdes.sink.ctrl
+        if with_cp0:
+            tx_valid = Signal()
+            tx_data  = Signal(32)
+            tx_ctrl  = Signal(4)
+            self.comb += [
+                serdes.sink.valid.eq(tx_valid | cp0_tx),
+                serdes.sink.data.eq(Mux(cp0_tx, cp0_value, tx_data)),
+                serdes.sink.ctrl.eq(Mux(cp0_tx, 0, tx_ctrl)),
+            ]
 
         # Fixed pattern: K27.7 marker, 0x44332211, 0x88776655, K29.7 marker.
         pattern_idx = Signal(2)
@@ -301,12 +371,12 @@ class GTHBringup(LiteXModule):
             prbs_chk.enable.eq(prbs_enable),
             # The GTH wrapper does not gate TX on sink.valid: drive Logical Idle (zeros)
             # between PRBS packets when the generator has no valid word.
-            serdes.sink.valid.eq(Mux(com_enable, 1,
+            tx_valid.eq(Mux(com_enable, 1,
                 Mux(pattern_enable, 1, Mux(prbs_enable, 1, prbs_valid)))),
-            serdes.sink.data.eq(Mux(com_enable, Constant(0xbcbcbcbc, 32),
+            tx_data.eq(Mux(com_enable, Constant(0xbcbcbcbc, 32),
                 Mux(pattern_enable, pattern_data,
                 Mux(prbs_valid, prbs_gen.source.data, 0)))),
-            serdes.sink.ctrl.eq(Mux(com_enable, Constant(0xf, 4),
+            tx_ctrl.eq(Mux(com_enable, Constant(0xf, 4),
                 Mux(pattern_enable, pattern_ctrl,
                 Mux(prbs_valid, prbs_gen.source.ctrl, 0)))),
             serdes.sink.first.eq(Mux(com_enable, 0,
@@ -415,6 +485,23 @@ def evaluate_gate1_loopback(status, min_words=1000):
                          errs.get("max_good_run")))
     return {"pass": all(c["pass"] for c in checks), "checks": checks,
             "prbs": prbs, "rx_errors": errs}
+
+
+def evaluate_cp0(first, last, stopped=None, min_words=1000):
+    """Validate a CP0 measurement from two checker status (stopped: status without CP0, loopback)."""
+    checks = [
+        _check("locked", first["locked"] == 1 and last["locked"] == 1, last["locked"]),
+        _check(f"words >= {min_words}, counting", last["words"] - first["words"] >= min_words,
+            last["words"]),
+        _check("errors = 0", last["errors"] == 0, last["errors"]),
+        _check("losses = 0", last["losses"] == 0, last["losses"]),
+    ]
+    if stopped is not None:
+        checks.append(_check("not locked without CP0",
+            stopped["locked"] == 0 and stopped["words"] == 0, stopped["locked"]))
+    symbols = 4*last["words"]
+    return {"pass": all(c["pass"] for c in checks), "checks": checks,
+        "symbol_error_ratio": last["errors"]/symbols if symbols else None}
 
 
 def gth_bringup_analyzer_signals(bringup, serdes):

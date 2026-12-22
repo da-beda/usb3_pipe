@@ -956,9 +956,12 @@ class GTH4Hard8b10b(LiteXModule):
     with_lfps_ports: bring-up of the GTHE4 LFPS detectors (RXLFPS*DET, not described in UG576), with
     an IP generated with these optional ports (GTH_LFPS_PORTS=1). rx_lfps_det is in sys: Warm Reset
     (0), U2/Loopback exit (1), U3 wakeup (2). The TX LFPS generators of the primitive stay off.
+
+    with_raw_rx: rx_raw (sys) disables the hard 8b/10b decoder, rx_raw_data (rx) is then the raw
+    40-bit words, first received bit in bit 0 (UG576 RX interface). source is not usable meanwhile.
     """
     def __init__(self, sys_clk, sys_clk_freq, refclk, tx_pads, rx_pads,
-        ip_name = GTH_HARD8B10B_IP_NAME, with_lfps_ports=False):
+        ip_name = GTH_HARD8B10B_IP_NAME, with_lfps_ports=False, with_raw_rx=False):
         assert sys_clk_freq == 125e6
 
         # SerDes interface (USB3SerDes.add_xcvr_datapath).
@@ -1139,6 +1142,19 @@ class GTH4Hard8b10b(LiteXModule):
             for name in ["txlfpstreset", "txlfpsu2lpexit", "txlfpsu3wake"]:
                 lfps_ports[f"i_{name}_in"] = 0
 
+        rx_decode = 1
+        if with_raw_rx:
+            self.rx_raw      = Signal()
+            self.rx_raw_data = Signal(40)
+            rx_raw    = Signal()
+            rx_decode = Signal(reset=1)
+            self.specials += MultiReg(self.rx_raw, rx_raw, "rx")
+            self.comb += [
+                rx_decode.eq(~rx_raw),
+                self.rx_raw_data.eq(Cat(*[Cat(rx_userdata[8*i:8*(i+1)], rxctrl0[i], rxctrl1[i])
+                    for i in range(4)])),
+            ]
+
         # Generated GT Wizard hard-8b10b IP.
         self.specials += Instance(ip_name,
             **lfps_ports,
@@ -1176,7 +1192,7 @@ class GTH4Hard8b10b(LiteXModule):
             o_gthtxp_out                      = tx_pads.p,
             # Control.
             i_loopback_in                     = self.loopback,
-            i_rx8b10ben_in                    = 1,
+            i_rx8b10ben_in                    = rx_decode,
             i_rxcdrhold_in                    = self.rx_cdrhold,
             i_rxcommadeten_in                 = 1,
             i_rxelecidlemode_in               = 0b00,
@@ -1226,7 +1242,7 @@ class GTHUSB3SerDes(USB3SerDes):
     generated IP must be configured for the same reference clock frequency.
     """
     def __init__(self, platform, sys_clk, sys_clk_freq, refclk_pads, refclk_freq,
-        tx_pads, rx_pads, ip_name=GTH_HARD8B10B_IP_NAME, with_lfps_ports=False):
+        tx_pads, rx_pads, ip_name=GTH_HARD8B10B_IP_NAME, with_lfps_ports=False, with_raw_rx=False):
         USB3SerDes.__init__(self)
         assert sys_clk_freq == 125e6
         assert refclk_freq in (125e6, 156.25e6)
@@ -1236,7 +1252,7 @@ class GTHUSB3SerDes(USB3SerDes):
 
         refclk = self.get_refclk(refclk_pads, buffer="IBUFDS_GTE4")
         gth = GTH4Hard8b10b(sys_clk, sys_clk_freq, refclk, tx_pads, rx_pads, ip_name=ip_name,
-            with_lfps_ports=with_lfps_ports)
+            with_lfps_ports=with_lfps_ports, with_raw_rx=with_raw_rx)
         self.comb += [
             gth.tx_idle.eq(self.tx_idle),
             gth.tx_polarity.eq(self.tx_polarity),

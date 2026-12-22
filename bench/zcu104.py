@@ -136,7 +136,7 @@ def default_gth_ip_xci(onboard_refclk=False, lfps_ports=False):
         "gth_usb3_hard8b10b.xci")
 
 class USB3SoC(USB3BaseSoC):
-    def __init__(self, platform, xci=None, bringup=False, lfps_ports=False,
+    def __init__(self, platform, xci=None, bringup=False, lfps_ports=False, cp0=False,
         with_analyzer=False, analyzer_group="link", analyzer_csv="analyzer.csv",
         usb3_kwargs={}, **kwargs):
         sys_clk_freq = int(125e6)
@@ -165,7 +165,8 @@ class USB3SoC(USB3BaseSoC):
             refclk_freq  = refclk_freq,
             tx_pads      = platform.request("usb3_tx"),
             rx_pads      = platform.request("usb3_rx"),
-            with_lfps_ports = lfps_ports)
+            with_lfps_ports = lfps_ports,
+            with_raw_rx     = cp0)
         self.usb3_serdes = usb3_serdes
 
         # Bring-up (SerDes-only) mode -------------------------------------------------------------
@@ -212,10 +213,12 @@ def main():
         help="SerDes-only bring-up mode (no USB3PHY/LTSSM/Core).")
     parser.add_argument("--lfps-ports", action="store_true",
         help="Expose the GTHE4 LFPS detectors (with --bringup, separate IP variant).")
+    parser.add_argument("--cp0", action="store_true",
+        help="Compliance pattern CP0 checker/generator (with --bringup).")
     usb3_soc_args(parser, output_dir="build/zcu104", with_uartbone=True)
     args = parser.parse_args()
-    if args.lfps_ports and not args.bringup:
-        parser.error("--lfps-ports requires --bringup.")
+    if (args.lfps_ports or args.cp0) and not args.bringup:
+        parser.error("--lfps-ports/--cp0 require --bringup.")
     if args.bringup and args.output_dir == "build/zcu104":
         args.output_dir = ("build/zcu104_bringup_onboard" if args.onboard_refclk
             else "build/zcu104_bringup")
@@ -239,6 +242,7 @@ def main():
             xci           = args.xci,
             bringup       = True,
             lfps_ports    = args.lfps_ports,
+            cp0           = args.cp0,
             with_analyzer = args.with_analyzer,
             analyzer_csv  = os.path.join(args.output_dir, "analyzer.csv"),
             with_uartbone = argdict["with_uartbone"],

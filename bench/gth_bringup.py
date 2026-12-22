@@ -36,7 +36,7 @@ import time
 
 from common import add_remote_args, open_remote # First: repository root on the path.
 from usb3_pipe.gth_bringup import (PATTERN_WORDS, PATTERN_CTRL, evaluate_gate0,
-    evaluate_gate1_pattern, evaluate_gate1_loopback, lfps_burst_parameters,
+    evaluate_gate1_pattern, evaluate_gate1_loopback, evaluate_cp0, lfps_burst_parameters,
     oob_sweep_plan)
 
 # Status CSR field map (offset -> name/width), from GTHBringup._status.
@@ -96,6 +96,14 @@ LFPS_DET_FIELDS = {
     "rx_lfps_reset_events":   "usb3_gth_bringup_rx_lfps_reset_events",
     "rx_lfps_u2_exit_events": "usb3_gth_bringup_rx_lfps_u2_exit_events",
     "rx_lfps_u3_wake_events": "usb3_gth_bringup_rx_lfps_u3_wake_events",
+}
+
+# Compliance pattern CP0 (images built with --cp0 only).
+CP0_FIELDS = {
+    "words":       "usb3_gth_bringup_cp0_words",
+    "errors":      "usb3_gth_bringup_cp0_errors",
+    "error_words": "usb3_gth_bringup_cp0_error_words",
+    "losses":      "usb3_gth_bringup_cp0_losses",
 }
 
 RX_ERROR_FIELDS = {
@@ -162,6 +170,14 @@ class GTHBringupClient:
             "prbs": prbs,
             "freq": freq,
         }
+
+    def has_cp0(self):
+        return hasattr(self.bus.regs, "usb3_gth_bringup_cp0_rx")
+
+    def cp0_status(self):
+        value = self.read("usb3_gth_bringup_cp0_status")
+        return {"locked": value & 0x1, "inverted": (value >> 1) & 0x1, "offset": (value >> 4) & 0xf,
+            **{name: self.read(reg) for name, reg in CP0_FIELDS.items()}}
 
     def clear(self):
         self.write("usb3_gth_bringup_clear", 1)
@@ -248,6 +264,9 @@ def _set_controls_idle(client):
                  "lfps_tx", "tx_polarity", "tx_inhibit", "rx_polarity",
                  "rx_cdrhold", "rx_reset"]:
         client.set_control(name, 0)
+    if client.has_cp0():
+        client.write("usb3_gth_bringup_cp0_tx", 0)
+        client.write("usb3_gth_bringup_cp0_rx", 0)
     client.set_control("rx_align", 1)
     client.set_control("tx_idle", 1)
     client.set_control("loopback", 0)
@@ -314,6 +333,45 @@ def run_gate1(client, args):
     print(json.dumps(result, indent=1))
     return result["pass"]
 
+
+# Compliance pattern CP0 ----------------------------------------------------------------------------
+
+def run_cp0_check(client, wait_s, loopback=False):
+    """Check CP0 on the RX pads (loopback: self-test in near-PCS loopback, with the checker expected
+    to find nothing once the generator is stopped)."""
+    if not client.has_cp0():
+        raise SystemExit("Image built without --cp0.")
+    def measure(seconds):
+        client.set_control("rx_reset", 1)
+        time.sleep(0.01)
+        client.set_control("rx_reset", 0)
+        time.sleep(0.3)
+        client.clear()
+        first = client.cp0_status()
+        time.sleep(seconds)
+        return first, client.cp0_status()
+
+    _set_controls_idle(client)
+    try:
+        client.write("usb3_gth_bringup_cp0_rx", 1)
+        if loopback:
+            client.set_control("loopback", 0b001)
+            client.set_control("rx_cdrhold", 1)
+            client.set_control("tx_idle", 0)
+            client.write("usb3_gth_bringup_cp0_tx", 1)
+        first, last = measure(wait_s)
+        freq = client.status()["freq"]
+        stopped = None
+        if loopback:
+            client.write("usb3_gth_bringup_cp0_tx", 0)
+            stopped = measure(0.2)[1]
+    finally:
+        _set_controls_idle(client)
+    result = evaluate_cp0(first, last, stopped)
+    result.update({"command": "cp0-loopback" if loopback else "cp0-check", "wait_s": wait_s,
+        "status": last, "freq": freq})
+    print(json.dumps(result, indent=1))
+    return result["pass"]
 
 # Gate 2/3 bench helpers ---------------------------------------------------------------------------
 
@@ -417,7 +475,8 @@ def main():
         "Commands: status, watch, clear, get <name>, set <name> <value>, lfps-on, lfps-off, "
         "loopback <off|near|N>, prbs-on, prbs-off, prbs-check, rx-reset, rx-cdrhold <0|1>, "
         "drp-read <addr>, drp-write <addr> <value>, drp-rmw <addr> <mask> <value>, "
-        "oob-check, drp-dump [path], gate0, gate1, gate01, lfps-burst, oob-sweep"))
+        "oob-check, drp-dump [path], gate0, gate1, gate01, lfps-burst, oob-sweep, "
+        "cp0-check, cp0-loopback"))
     args = parser.parse_args()
 
     bus = open_remote(args)
@@ -498,6 +557,9 @@ def main():
                 print(f"rx_cdrhold = {arg}")
             elif cmd == "lfps-burst":
                 run_lfps_burst(client, args.burst_ms, args.bursts, args.burst_gap_ms)
+            elif cmd in ("cp0-check", "cp0-loopback"):
+                if not run_cp0_check(client, args.wait, loopback=(cmd == "cp0-loopback")):
+                    raise SystemExit(1)
             elif cmd == "oob-sweep":
                 if not run_oob_sweep(client, args.sweep_dwell, args.sweep_keep, args.sweep_reset_ms):
                     raise SystemExit(1)
