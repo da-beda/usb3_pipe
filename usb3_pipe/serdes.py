@@ -959,6 +959,7 @@ class GTH4Hard8b10b(LiteXModule):
 
     with_raw_rx: rx_raw (sys) disables the hard 8b/10b decoder, rx_raw_data (rx) is then the raw
     40-bit words, first received bit in bit 0 (UG576 RX interface). source is not usable meanwhile.
+    rx_raw_active is rx_raw in the rx clock domain (to be used there: a single synchronizer).
     """
     def __init__(self, sys_clk, sys_clk_freq, refclk, tx_pads, rx_pads,
         ip_name = GTH_HARD8B10B_IP_NAME, with_lfps_ports=False, with_raw_rx=False):
@@ -1144,13 +1145,13 @@ class GTH4Hard8b10b(LiteXModule):
 
         rx_decode = 1
         if with_raw_rx:
-            self.rx_raw      = Signal()
-            self.rx_raw_data = Signal(40)
-            rx_raw    = Signal()
+            self.rx_raw        = Signal()
+            self.rx_raw_active = Signal()
+            self.rx_raw_data   = Signal(40)
             rx_decode = Signal(reset=1)
-            self.specials += MultiReg(self.rx_raw, rx_raw, "rx")
+            self.specials += MultiReg(self.rx_raw, self.rx_raw_active, "rx")
             self.comb += [
-                rx_decode.eq(~rx_raw),
+                rx_decode.eq(~self.rx_raw_active),
                 self.rx_raw_data.eq(Cat(*[Cat(rx_userdata[8*i:8*(i+1)], rxctrl0[i], rxctrl1[i])
                     for i in range(4)])),
             ]

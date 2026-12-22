@@ -205,7 +205,17 @@ class TestGTHUSB3SerDes(unittest.TestCase):
         crossing, = [s for s in fragment.specials
             if isinstance(s, MultiReg) and s.i is serdes.gth.rx_raw]
         self.assertEqual(crossing.odomain, "rx")
+        self.assertIs(crossing.o, serdes.gth.rx_raw_active)
         self.assertEqual(len(serdes.gth.rx_raw_data), 40)
+
+        # Bring-up: the CP0 checker enable from the same synchronizer.
+        serdes   = self.make_serdes(with_raw_rx=True)
+        bringup  = GTHBringup(serdes, 125e6)
+        fragment = bringup.get_fragment()
+        self.assertFalse([s for s in fragment.specials
+            if isinstance(s, MultiReg) and s.o is bringup.cp0_checker.enable])
+        self.assertFalse([s for s in fragment.specials
+            if isinstance(s, MultiReg) and s.odomain == "rx" and s.i is bringup._cp0_rx.storage])
 
     def test_elaboration_and_ip_connection(self):
         serdes = self.make_serdes()

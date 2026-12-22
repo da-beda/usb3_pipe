@@ -201,6 +201,8 @@ class TestGTHBringup(unittest.TestCase):
                 gt = self.serdes.gth
                 gt.rx_raw      = Signal()
                 gt.rx_raw_data = Signal(40)
+                gt.rx_raw_active = Signal()
+                self.sync.rx  += gt.rx_raw_active.eq(gt.rx_raw)
                 self.bringup = GTHBringup(self.serdes, 125e6)
                 self.encoder = encoder = Encoder(4, lsb_first=True)
                 line, line_d = Signal(40), Signal(40)

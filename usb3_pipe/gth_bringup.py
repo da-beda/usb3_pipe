@@ -253,7 +253,6 @@ class GTHBringup(LiteXModule):
             self.cp0_checker = cp0_checker = ClockDomainsRenamer("rx")(CP0Checker())
             self.cp0_clear   = cp0_clear   = PulseSynchronizer("sys", "rx")
             self.specials += [
-                MultiReg(cp0_rx,               cp0_checker.enable, "rx"),
                 MultiReg(cp0_checker.locked,   self._cp0_status.fields.locked),
                 MultiReg(cp0_checker.inverted, self._cp0_status.fields.inverted),
                 MultiReg(cp0_checker.offset,   self._cp0_status.fields.offset),
@@ -261,6 +260,7 @@ class GTHBringup(LiteXModule):
             self.comb += [
                 cp0_clear.i.eq(self._clear.re),
                 cp0_checker.clear.eq(cp0_clear.o),
+                cp0_checker.enable.eq(gt.rx_raw_active),
                 cp0_checker.data.eq(gt.rx_raw_data),
             ]
             for name, description in [
