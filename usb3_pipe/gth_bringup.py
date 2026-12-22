@@ -223,6 +223,34 @@ class GTHBringup(LiteXModule):
                     )
                 ]
 
+        # Receiver detection on request (GTHUSB3SerDes with_rx_detect only).
+        if getattr(serdes, "rx_detect_capable", False):
+            self._rx_detect_start  = CSR()
+            self._rx_detect_status = CSRStatus(fields=[
+                CSRField("busy",      size=1, offset=0, description="Detection in progress."),
+                CSRField("present",   size=1, offset=1, description="Receiver present."),
+                CSRField("timed_out", size=1, offset=2, description="No answer from the GTH."),
+            ])
+            self._rx_detect_count = CSRStatus(32,
+                description="Detections completed (cleared by clear).")
+            self.sync += [
+                If(self._rx_detect_start.re,
+                    serdes.rx_detect.eq(1)
+                ).Elif(serdes.rx_detect_done,
+                    serdes.rx_detect.eq(0)
+                ),
+                If(self._clear.re,
+                    self._rx_detect_count.status.eq(0)
+                ).Elif(serdes.rx_detect_done,
+                    self._rx_detect_count.status.eq(self._rx_detect_count.status + 1)
+                ),
+            ]
+            self.comb += [
+                self._rx_detect_status.fields.busy.eq(serdes.rx_detect),
+                self._rx_detect_status.fields.present.eq(gt.rx_detector.present),
+                self._rx_detect_status.fields.timed_out.eq(gt.rx_detector.timed_out),
+            ]
+
         # Compliance pattern CP0 (GTHUSB3SerDes with_raw_rx only): checker on the raw RX words, TX
         # generator for a loopback self-test.
         with_cp0  = hasattr(gt, "rx_raw_data")

@@ -191,6 +191,42 @@ class TestGTHBringup(unittest.TestCase):
 
         run_simulation(dut, [generator()])
 
+    def test_rx_detect(self):
+        self.assertFalse(hasattr(DUT().bringup, "_rx_detect_start"))
+        dut = DUT.__new__(DUT)
+        LiteXModule.__init__(dut)
+        dut.serdes = serdes = FakeSerDes()
+        serdes.rx_detect_capable = True
+        serdes.rx_detect         = Signal()
+        serdes.rx_detect_done    = Signal()
+        serdes.gth.rx_detector   = detector = Module()
+        detector.present, detector.timed_out = Signal(), Signal()
+        dut.submodules.bringup = br = GTHBringup(serdes, 125e6)
+
+        def generator():
+            fields = br._rx_detect_status.fields
+            for n, (present, timed_out) in enumerate([(1, 0), (0, 0), (0, 1)]):
+                yield br._rx_detect_start.re.eq(1)
+                yield
+                yield br._rx_detect_start.re.eq(0)
+                for _ in range(8):
+                    yield
+                self.assertEqual((yield serdes.rx_detect), 1) # Held until done.
+                self.assertEqual((yield fields.busy), 1)
+                yield detector.present.eq(present)
+                yield detector.timed_out.eq(timed_out)
+                yield serdes.rx_detect_done.eq(1)
+                yield
+                yield serdes.rx_detect_done.eq(0)
+                yield
+                yield
+                self.assertEqual((yield serdes.rx_detect), 0)
+                self.assertEqual((yield fields.present), present)
+                self.assertEqual((yield fields.timed_out), timed_out)
+                self.assertEqual((yield br._rx_detect_count.status), n + 1)
+
+        run_simulation(dut, [generator()])
+
     def test_cp0_loopback(self):
         # CP0 generator to checker through an 8b/10b encoder, 13 bits of latency and an inversion.
         self.assertFalse(hasattr(DUT().bringup, "_cp0_rx"))

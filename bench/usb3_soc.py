@@ -439,7 +439,8 @@ def add_usb3_device(soc, serdes, leds=[], leds_inverted=False,
         link_words    = link_words,
         pipe_cd       = phy_cd,
         pipe_clk_freq = phy_clk_freq,
-        with_u1u2     = with_lpm or (phy_cd is None)) # U1/U2 only with LPM on slow fabrics.
+        with_u1u2     = with_lpm or (phy_cd is None), # U1/U2 only with LPM on slow fabrics.
+        with_rx_detect = getattr(serdes, "rx_detect_capable", False))
     if (phy_cd is not None) and not with_debug:
         # Minimal PHY status (no USB3PHYDebug): LTSSM state (get_ltssm_states), U0, SerDes ready.
         usb3_phy.status = CSRStatus(fields=[

@@ -174,6 +174,9 @@ class GTHBringupClient:
     def has_cp0(self):
         return hasattr(self.bus.regs, "usb3_gth_bringup_cp0_rx")
 
+    def has_rx_detect(self):
+        return hasattr(self.bus.regs, "usb3_gth_bringup_rx_detect_start")
+
     def cp0_status(self):
         value = self.read("usb3_gth_bringup_cp0_status")
         return {"locked": value & 0x1, "inverted": (value >> 1) & 0x1, "offset": (value >> 4) & 0xf,
@@ -373,6 +376,37 @@ def run_cp0_check(client, wait_s, loopback=False):
     print(json.dumps(result, indent=1))
     return result["pass"]
 
+# Receiver detection --------------------------------------------------------------------------------
+
+def run_rx_detect(client, count):
+    """Detect the far-end receiver count times, with the transmitter in electrical idle."""
+    if not client.has_rx_detect():
+        raise SystemExit("Image built without --rx-detect.")
+    _set_controls_idle(client)
+    client.clear()
+    results = []
+    for _ in range(count):
+        client.write("usb3_gth_bringup_rx_detect_start", 1)
+        deadline = time.monotonic() + 1.0
+        while (status := client.read("usb3_gth_bringup_rx_detect_status")) & 0b001:
+            if time.monotonic() > deadline:
+                raise SystemExit("Receiver detection does not end.")
+        results.append(status)
+    present   = sum((status >> 1) & 1 for status in results)
+    timed_out = sum((status >> 2) & 1 for status in results)
+    result = {
+        "command":    "rx-detect",
+        "detections": client.read("usb3_gth_bringup_rx_detect_count"),
+        "present":    present,
+        "absent":     count - present - timed_out,
+        "timed_out":  timed_out,
+        "status":     client.status()["status"],
+    }
+    # A valid measurement: every detection answered, all with the same result.
+    result["pass"] = (result["detections"] == count) and (timed_out == 0) and (present in [0, count])
+    print(json.dumps(result, indent=1))
+    return result["pass"]
+
 # Gate 2/3 bench helpers ---------------------------------------------------------------------------
 
 def run_lfps_burst(client, pulse_ms, count, gap_ms):
@@ -470,13 +504,14 @@ def main():
     parser.add_argument("--sweep-dwell", default=0.25, type=float, help="Observation time per oob-sweep row (s).")
     parser.add_argument("--sweep-reset-ms", default=0, type=float, help="RX reset after each oob-sweep row writes (ms, 0: none).")
     parser.add_argument("--sweep-keep", action="store_true", help="Leave the last oob-sweep configuration active.")
+    parser.add_argument("--detections", default=10, type=int, help="Number of receiver detections for rx-detect.")
     parser.add_argument("--json",   action="store_true", help="JSON output (for commands with text).")
     parser.add_argument("commands", nargs="+", help=(
         "Commands: status, watch, clear, get <name>, set <name> <value>, lfps-on, lfps-off, "
         "loopback <off|near|N>, prbs-on, prbs-off, prbs-check, rx-reset, rx-cdrhold <0|1>, "
         "drp-read <addr>, drp-write <addr> <value>, drp-rmw <addr> <mask> <value>, "
         "oob-check, drp-dump [path], gate0, gate1, gate01, lfps-burst, oob-sweep, "
-        "cp0-check, cp0-loopback"))
+        "cp0-check, cp0-loopback, rx-detect"))
     args = parser.parse_args()
 
     bus = open_remote(args)
@@ -559,6 +594,9 @@ def main():
                 run_lfps_burst(client, args.burst_ms, args.bursts, args.burst_gap_ms)
             elif cmd in ("cp0-check", "cp0-loopback"):
                 if not run_cp0_check(client, args.wait, loopback=(cmd == "cp0-loopback")):
+                    raise SystemExit(1)
+            elif cmd == "rx-detect":
+                if not run_rx_detect(client, args.detections):
                     raise SystemExit(1)
             elif cmd == "oob-sweep":
                 if not run_oob_sweep(client, args.sweep_dwell, args.sweep_keep, args.sweep_reset_ms):

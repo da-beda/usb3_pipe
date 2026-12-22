@@ -137,7 +137,7 @@ def default_gth_ip_xci(onboard_refclk=False, lfps_ports=False):
 
 class USB3SoC(USB3BaseSoC):
     def __init__(self, platform, xci=None, bringup=False, lfps_ports=False, cp0=False,
-        with_analyzer=False, analyzer_group="link", analyzer_csv="analyzer.csv",
+        rx_detect=False, with_analyzer=False, analyzer_group="link", analyzer_csv="analyzer.csv",
         usb3_kwargs={}, **kwargs):
         sys_clk_freq = int(125e6)
         onboard_refclk = getattr(platform, "onboard_refclk", False)
@@ -166,7 +166,8 @@ class USB3SoC(USB3BaseSoC):
             tx_pads      = platform.request("usb3_tx"),
             rx_pads      = platform.request("usb3_rx"),
             with_lfps_ports = lfps_ports,
-            with_raw_rx     = cp0)
+            with_raw_rx     = cp0,
+            with_rx_detect  = rx_detect)
         self.usb3_serdes = usb3_serdes
 
         # Bring-up (SerDes-only) mode -------------------------------------------------------------
@@ -215,6 +216,8 @@ def main():
         help="Expose the GTHE4 LFPS detectors (with --bringup, separate IP variant).")
     parser.add_argument("--cp0", action="store_true",
         help="Compliance pattern CP0 checker/generator (with --bringup).")
+    parser.add_argument("--rx-detect", action="store_true",
+        help="GTH receiver detection: Rx.Detect before the training, on request with --bringup.")
     usb3_soc_args(parser, output_dir="build/zcu104", with_uartbone=True)
     args = parser.parse_args()
     if (args.lfps_ports or args.cp0) and not args.bringup:
@@ -243,6 +246,7 @@ def main():
             bringup       = True,
             lfps_ports    = args.lfps_ports,
             cp0           = args.cp0,
+            rx_detect     = args.rx_detect,
             with_analyzer = args.with_analyzer,
             analyzer_csv  = os.path.join(args.output_dir, "analyzer.csv"),
             with_uartbone = argdict["with_uartbone"],
@@ -250,7 +254,8 @@ def main():
         )
     else:
         soc = USB3SoC(platform,
-            xci  = args.xci,
+            xci       = args.xci,
+            rx_detect = args.rx_detect,
             **argdict)
     usb3_soc_build(parser, args, soc)
 
