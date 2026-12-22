@@ -201,6 +201,26 @@ class GTHBringup(LiteXModule):
             self._rx_error_cycles.status.eq(error_cycles),
         ]
 
+        # GTHE4 LFPS detectors events (GTHUSB3SerDes with_lfps_ports only).
+        rx_lfps_det = getattr(gt, "rx_lfps_det", None)
+        if rx_lfps_det is not None:
+            self._rx_lfps_det = CSRStatus(3,
+                description="GTHE4 LFPS detectors: Warm Reset (0), U2 exit (1), U3 wakeup (2).")
+            self.comb += self._rx_lfps_det.status.eq(rx_lfps_det)
+            for i, name in enumerate(["reset", "u2_exit", "u3_wake"]):
+                events = CSRStatus(32, name=f"rx_lfps_{name}_events",
+                    description=f"GTHE4 LFPS {name} detections (cleared by clear).")
+                setattr(self, f"_rx_lfps_{name}_events", events)
+                det_d = Signal()
+                self.sync += [
+                    det_d.eq(rx_lfps_det[i]),
+                    If(self._clear.re,
+                        events.status.eq(0)
+                    ).Elif(rx_lfps_det[i] & ~det_d,
+                        events.status.eq(events.status + 1)
+                    )
+                ]
+
         # LFPS forced square wave (3 sys cycles per half-period = ~20.8MHz at 125MHz).
         lfps_clk = Signal()
         lfps_cnt = Signal(max=3)

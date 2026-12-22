@@ -166,6 +166,30 @@ class TestGTHBringup(unittest.TestCase):
 
         run_simulation(dut, [generator()])
 
+    def test_lfps_detectors(self):
+        # Counters only with the detectors (same CSR map as before without).
+        self.assertFalse(hasattr(DUT().bringup, "_rx_lfps_reset_events"))
+        dut = DUT.__new__(DUT)
+        LiteXModule.__init__(dut)
+        dut.serdes = FakeSerDes()
+        dut.serdes.gth.rx_lfps_det = det = Signal(3)
+        dut.submodules.bringup = br = GTHBringup(dut.serdes, 125e6)
+
+        def generator():
+            for value in [0b001, 0b000, 0b001, 0b011, 0b000, 0b100, 0b000]:
+                yield det.eq(value)
+                for _ in range(3):
+                    yield
+            for name, count in [("reset", 2), ("u2_exit", 1), ("u3_wake", 1)]:
+                self.assertEqual((yield getattr(br, f"_rx_lfps_{name}_events").status), count)
+            yield br._clear.re.eq(1)
+            yield
+            yield br._clear.re.eq(0)
+            yield
+            self.assertEqual((yield br._rx_lfps_reset_events.status), 0)
+
+        run_simulation(dut, [generator()])
+
     def test_prbs_loopback(self):
         dut = DUT()
         br = dut.bringup

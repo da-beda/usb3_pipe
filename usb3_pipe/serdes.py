@@ -952,9 +952,13 @@ class GTH4Hard8b10b(LiteXModule):
     IP configuration: 5Gbps, 125MHz CPLL reference, 32-bit user / 40-bit internal hard 8b/10b,
     125MHz user clocks, RX elastic buffer, OOB enabled, CPLL calibration/powergood helpers included.
     The generated IP module name must be `ip_name` and its XCI added to the platform.
+
+    with_lfps_ports: bring-up of the GTHE4 LFPS detectors (RXLFPS*DET, not described in UG576), with
+    an IP generated with these optional ports (GTH_LFPS_PORTS=1). rx_lfps_det is in sys: Warm Reset
+    (0), U2/Loopback exit (1), U3 wakeup (2). The TX LFPS generators of the primitive stay off.
     """
     def __init__(self, sys_clk, sys_clk_freq, refclk, tx_pads, rx_pads,
-        ip_name = GTH_HARD8B10B_IP_NAME):
+        ip_name = GTH_HARD8B10B_IP_NAME, with_lfps_ports=False):
         assert sys_clk_freq == 125e6
 
         # SerDes interface (USB3SerDes.add_xcvr_datapath).
@@ -1117,8 +1121,27 @@ class GTH4Hard8b10b(LiteXModule):
                 decoder.disparity_error.eq(rxctrl1[i] & ~rxctrl3[i]),
             ]
 
+        # GTHE4 LFPS detectors. Their clock domain and pulse width are not documented: each output
+        # sets its flag asynchronously, released on sys, so that a short pulse is not missed.
+        lfps_ports = {}
+        if with_lfps_ports:
+            self.rx_lfps_det = Signal(3)
+            for i, name in enumerate(["rxlfpstresetdet", "rxlfpsu2lpexitdet", "rxlfpsu3wakedet"]):
+                det = Signal(name=name)
+                cd  = ClockDomain(f"rx_lfps_det{i}")
+                setattr(self, f"cd_rx_lfps_det{i}", cd)
+                self.comb     += cd.clk.eq(ClockSignal("sys"))
+                self.specials += [
+                    AsyncResetSynchronizer(cd, det),
+                    MultiReg(cd.rst, self.rx_lfps_det[i]),
+                ]
+                lfps_ports[f"o_{name}_out"] = det
+            for name in ["txlfpstreset", "txlfpsu2lpexit", "txlfpsu3wake"]:
+                lfps_ports[f"i_{name}_in"] = 0
+
         # Generated GT Wizard hard-8b10b IP.
         self.specials += Instance(ip_name,
+            **lfps_ports,
             # User clocks / reset controller.
             i_gtwiz_userclk_tx_reset_in       = userclk_reset,
             i_gtwiz_userclk_rx_reset_in       = userclk_reset,
@@ -1203,7 +1226,7 @@ class GTHUSB3SerDes(USB3SerDes):
     generated IP must be configured for the same reference clock frequency.
     """
     def __init__(self, platform, sys_clk, sys_clk_freq, refclk_pads, refclk_freq,
-        tx_pads, rx_pads, ip_name=GTH_HARD8B10B_IP_NAME):
+        tx_pads, rx_pads, ip_name=GTH_HARD8B10B_IP_NAME, with_lfps_ports=False):
         USB3SerDes.__init__(self)
         assert sys_clk_freq == 125e6
         assert refclk_freq in (125e6, 156.25e6)
@@ -1212,7 +1235,8 @@ class GTHUSB3SerDes(USB3SerDes):
         # # #
 
         refclk = self.get_refclk(refclk_pads, buffer="IBUFDS_GTE4")
-        gth = GTH4Hard8b10b(sys_clk, sys_clk_freq, refclk, tx_pads, rx_pads, ip_name=ip_name)
+        gth = GTH4Hard8b10b(sys_clk, sys_clk_freq, refclk, tx_pads, rx_pads, ip_name=ip_name,
+            with_lfps_ports=with_lfps_ports)
         self.comb += [
             gth.tx_idle.eq(self.tx_idle),
             gth.tx_polarity.eq(self.tx_polarity),

@@ -91,6 +91,13 @@ COUNTER_FIELDS = {
     "rx_error_cycles":    "usb3_gth_bringup_rx_error_cycles",
 }
 
+# GTHE4 LFPS detectors (images built with --lfps-ports only).
+LFPS_DET_FIELDS = {
+    "rx_lfps_reset_events":   "usb3_gth_bringup_rx_lfps_reset_events",
+    "rx_lfps_u2_exit_events": "usb3_gth_bringup_rx_lfps_u2_exit_events",
+    "rx_lfps_u3_wake_events": "usb3_gth_bringup_rx_lfps_u3_wake_events",
+}
+
 RX_ERROR_FIELDS = {
     "symbols":         "usb3_serdes_debug_rx_errors_symbols_count",
     "decoder_invalid": "usb3_serdes_debug_rx_errors_decoder_invalid_count",
@@ -136,6 +143,8 @@ class GTHBringupClient:
             for name, offset, width in STATUS_FIELDS}
         status["rxbufstatus"] = self.read("usb3_gth_bringup_rxbufstatus")
         counters = {name: self.counter(name) for name in COUNTER_FIELDS}
+        counters.update({name: self.read(reg) for name, reg in LFPS_DET_FIELDS.items()
+            if hasattr(self.bus.regs, reg)})
         rx_errors = {name: self.read(reg) for name, reg in RX_ERROR_FIELDS.items()}
         prbs = {name: self.read(reg) for name, reg in PRBS_FIELDS.items()}
         tx_freq = self.read("usb3_serdes_debug_tx_freq_value")
@@ -333,7 +342,8 @@ def run_lfps_burst(client, pulse_ms, count, gap_ms):
     return result
 
 
-def run_oob_sweep(client, dwell_s, keep_last=False):
+def run_oob_sweep(client, dwell_s, keep_last=False, reset_ms=0):
+    """reset_ms: RX reset after the DRP writes of each step (0: none)."""
     originals = {addr: client.drp_read(addr) for addr in OOB_DRP_ADDRS}
     plan = oob_sweep_plan(originals)
     rows = []
@@ -344,6 +354,11 @@ def run_oob_sweep(client, dwell_s, keep_last=False):
             if current != value:
                 client.drp_write(addr, value)
                 changes[f"0x{addr:03x}"] = [f"0x{current:04x}", f"0x{value:04x}"]
+        if reset_ms:
+            client.set_control("rx_reset", 1)
+            time.sleep(reset_ms / 1000.0)
+            client.set_control("rx_reset", 0)
+            time.sleep(0.2)
         client.clear()
         if dwell_s > 0:
             time.sleep(dwell_s)
@@ -395,6 +410,7 @@ def main():
     parser.add_argument("--bursts", default=1, type=int, help="Number of LFPS bursts for lfps-burst.")
     parser.add_argument("--burst-gap-ms", default=1.0, type=float, help="Gap between LFPS bursts (ms).")
     parser.add_argument("--sweep-dwell", default=0.25, type=float, help="Observation time per oob-sweep row (s).")
+    parser.add_argument("--sweep-reset-ms", default=0, type=float, help="RX reset after each oob-sweep row writes (ms, 0: none).")
     parser.add_argument("--sweep-keep", action="store_true", help="Leave the last oob-sweep configuration active.")
     parser.add_argument("--json",   action="store_true", help="JSON output (for commands with text).")
     parser.add_argument("commands", nargs="+", help=(
@@ -483,7 +499,7 @@ def main():
             elif cmd == "lfps-burst":
                 run_lfps_burst(client, args.burst_ms, args.bursts, args.burst_gap_ms)
             elif cmd == "oob-sweep":
-                if not run_oob_sweep(client, args.sweep_dwell, args.sweep_keep):
+                if not run_oob_sweep(client, args.sweep_dwell, args.sweep_keep, args.sweep_reset_ms):
                     raise SystemExit(1)
             elif cmd == "drp-read":
                 addr = int(cmds[i], 0); i += 1

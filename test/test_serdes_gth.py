@@ -9,6 +9,7 @@ import unittest
 from migen import *
 from migen.fhdl.specials import Instance
 from migen.genlib.cdc import MultiReg
+from migen.genlib.resetsync import AsyncResetSynchronizer
 
 from litex.build.xilinx import XilinxUSPPlatform
 from litex.gen import LiteXModule
@@ -161,7 +162,7 @@ class TestGTHTXControl(unittest.TestCase):
 
 
 class TestGTHUSB3SerDes(unittest.TestCase):
-    def make_serdes(self):
+    def make_serdes(self, **kwargs):
         platform = XilinxUSPPlatform("xczu7ev-ffvc1156-2-e", io=[])
         return GTHUSB3SerDes(platform,
             sys_clk      = Signal(),
@@ -169,7 +170,31 @@ class TestGTHUSB3SerDes(unittest.TestCase):
             refclk_pads  = _pads("p", "n"),
             refclk_freq  = 125e6,
             tx_pads      = _pads("p", "n"),
-            rx_pads      = _pads("p", "n"))
+            rx_pads      = _pads("p", "n"),
+            **kwargs)
+
+    def test_lfps_ports(self):
+        names = ["rxlfpstresetdet", "rxlfpsu2lpexitdet", "rxlfpsu3wakedet"]
+        def outputs(ip):
+            return {i.name: i.expr for i in ip.items if isinstance(i, Instance.Output)}
+
+        # Off by default: the qualified IP does not have these ports.
+        ip = _instance(self.make_serdes().get_fragment(), "gth_usb3_hard8b10b")
+        self.assertFalse([i.name for i in ip.items if "lfps" in getattr(i, "name", "")])
+
+        serdes   = self.make_serdes(with_lfps_ports=True)
+        fragment = serdes.get_fragment()
+        ip       = _instance(fragment, "gth_usb3_hard8b10b")
+        for name in ["txlfpstreset", "txlfpsu2lpexit", "txlfpsu3wake"]:
+            self.assertEqual(_input(ip, f"{name}_in").value, 0)
+        # Each detector sets its own flag asynchronously, then crosses to sys.
+        for i, name in enumerate(names):
+            det  = outputs(ip)[f"{name}_out"]
+            flag, = [s for s in fragment.specials
+                if isinstance(s, AsyncResetSynchronizer) and s.async_reset is det]
+            self.assertIs(flag.cd, getattr(serdes.gth, f"cd_rx_lfps_det{i}"))
+            self.assertEqual(len([s for s in fragment.specials
+                if isinstance(s, MultiReg) and s.i is flag.cd.rst]), 1)
 
     def test_elaboration_and_ip_connection(self):
         serdes = self.make_serdes()

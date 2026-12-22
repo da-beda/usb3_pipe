@@ -124,18 +124,19 @@ class _CRG(LiteXModule):
 
 # USB3SoC ------------------------------------------------------------------------------------------
 
-def default_gth_ip_xci(onboard_refclk=False):
+def gth_ip_project(onboard_refclk=False, lfps_ports=False):
+    return "gth_usb3_hard8b10b{}{}_project".format(
+        "_156m25" if onboard_refclk else "",
+        "_lfps"   if lfps_ports     else "")
+
+def default_gth_ip_xci(onboard_refclk=False, lfps_ports=False):
     root = os.path.normpath(os.path.join(os.path.dirname(__file__), ".."))
-    if onboard_refclk:
-        project_name = "gth_usb3_hard8b10b_156m25_project"
-    else:
-        project_name = "gth_usb3_hard8b10b_project"
-    return os.path.join(root, "build", "vivado", project_name,
+    return os.path.join(root, "build", "vivado", gth_ip_project(onboard_refclk, lfps_ports),
         "gth_usb3_hard8b10b.srcs", "sources_1", "ip", "gth_usb3_hard8b10b",
         "gth_usb3_hard8b10b.xci")
 
 class USB3SoC(USB3BaseSoC):
-    def __init__(self, platform, xci=None, bringup=False,
+    def __init__(self, platform, xci=None, bringup=False, lfps_ports=False,
         with_analyzer=False, analyzer_group="link", analyzer_csv="analyzer.csv",
         usb3_kwargs={}, **kwargs):
         sys_clk_freq = int(125e6)
@@ -143,7 +144,7 @@ class USB3SoC(USB3BaseSoC):
         refclk_freq = 156.25e6 if onboard_refclk else 125e6
 
         if xci is None:
-            xci = default_gth_ip_xci(onboard_refclk)
+            xci = default_gth_ip_xci(onboard_refclk, lfps_ports)
         if not os.path.exists(xci):
             raise FileNotFoundError(
                 f"GT Wizard IP not found: {xci}\n"
@@ -163,7 +164,8 @@ class USB3SoC(USB3BaseSoC):
             refclk_pads  = platform.request("gth_refclk"),
             refclk_freq  = refclk_freq,
             tx_pads      = platform.request("usb3_tx"),
-            rx_pads      = platform.request("usb3_rx"))
+            rx_pads      = platform.request("usb3_rx"),
+            with_lfps_ports = lfps_ports)
         self.usb3_serdes = usb3_serdes
 
         # Bring-up (SerDes-only) mode -------------------------------------------------------------
@@ -208,8 +210,12 @@ def main():
         help="Use ZCU104 onboard 156.25MHz MGTREFCLK1_226 (U10/U9) instead of FMC GBTCLK0_M2C.")
     parser.add_argument("--bringup", action="store_true",
         help="SerDes-only bring-up mode (no USB3PHY/LTSSM/Core).")
+    parser.add_argument("--lfps-ports", action="store_true",
+        help="Expose the GTHE4 LFPS detectors (with --bringup, separate IP variant).")
     usb3_soc_args(parser, output_dir="build/zcu104", with_uartbone=True)
     args = parser.parse_args()
+    if args.lfps_ports and not args.bringup:
+        parser.error("--lfps-ports requires --bringup.")
     if args.bringup and args.output_dir == "build/zcu104":
         args.output_dir = ("build/zcu104_bringup_onboard" if args.onboard_refclk
             else "build/zcu104_bringup")
@@ -217,9 +223,11 @@ def main():
     if args.generate_ip:
         root = os.path.normpath(os.path.join(os.path.dirname(__file__), ".."))
         env = os.environ.copy()
+        env["GTH_PROJECT_NAME"] = gth_ip_project(args.onboard_refclk, args.lfps_ports)
         if args.onboard_refclk:
             env["GTH_REFCLK_FREQ"] = "156.25"
-            env["GTH_PROJECT_NAME"] = "gth_usb3_hard8b10b_156m25_project"
+        if args.lfps_ports:
+            env["GTH_LFPS_PORTS"] = "1"
         subprocess.check_call(["vivado", "-mode", "batch", "-nojournal", "-nolog",
             "-source", os.path.join(root, "tools", "vivado", "gth_usb3_hard8b10b.tcl")],
             cwd=root, env=env)
@@ -230,6 +238,7 @@ def main():
         soc = USB3SoC(platform,
             xci           = args.xci,
             bringup       = True,
+            lfps_ports    = args.lfps_ports,
             with_analyzer = args.with_analyzer,
             analyzer_csv  = os.path.join(args.output_dir, "analyzer.csv"),
             with_uartbone = argdict["with_uartbone"],

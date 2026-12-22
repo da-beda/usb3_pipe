@@ -6,6 +6,8 @@
 # Output project/XCI: build/vivado/gth_usb3_hard8b10b_project/ (override with GTH_PROJECT_NAME)
 # Reference clock: 125 MHz (default, FMC GBTCLK0_M2C) or 156.25 MHz (set GTH_REFCLK_FREQ,
 # ZCU104 onboard MGTREFCLK1_226 HDMI_DRU_CLOCK).
+# LFPS bring-up: GTH_LFPS_PORTS=1 adds the GTHE4 LFPS detector/generator ports (GTHUSB3SerDes
+# with_lfps_ports, bench/zcu104.py --lfps-ports).
 # The target adds the generated XCI with platform.add_ip(...).
 
 set root [file normalize [file join [file dirname [file normalize [info script]]] ../..]]
@@ -34,6 +36,12 @@ set optional_ports {drpclk_in drpaddr_in drpdi_in drpen_in drpwe_in drpdo_out dr
   rxcdrlock_out rxresetdone_out txresetdone_out rxrecclkout_out \
   cplllock_out phystatus_out rxstatus_out tx8b10bbypass_in \
   rxcominitdet_out rxcomsasdet_out rxcomwakedet_out}
+
+set lfps_ports [expr {[info exists ::env(GTH_LFPS_PORTS)] && $::env(GTH_LFPS_PORTS) eq "1"}]
+if {$lfps_ports} {
+    lappend optional_ports txlfpstreset_in txlfpsu2lpexit_in txlfpsu3wake_in \
+      rxlfpstresetdet_out rxlfpsu2lpexitdet_out rxlfpsu3wakedet_out
+}
 
 if {$refclk_freq == 125} {
     set tx_outclk_source {TXPLLREFCLK_DIV1}
@@ -125,6 +133,18 @@ foreach label {RX_CLK25_DIV TX_CLK25_DIV} {
     if {![string match "*$pattern*" $text]} {
         puts "GTH_IP_ATTR_FAILED $label missing: $pattern"
         exit 1
+    }
+}
+if {$lfps_ports} {
+    set fh [open [file join $projdir ${ipname}.gen sources_1 ip $ipname synth ${ipname}.v] r]
+    set top [read $fh]
+    close $fh
+    foreach port {txlfpstreset_in txlfpsu2lpexit_in txlfpsu3wake_in \
+      rxlfpstresetdet_out rxlfpsu2lpexitdet_out rxlfpsu3wakedet_out} {
+        if {[string first " $port;" $top] < 0} {
+            puts "GTH_IP_PORT_FAILED $port"
+            exit 1
+        }
     }
 }
 puts "GTH_IP_GENERATED $projdir"
