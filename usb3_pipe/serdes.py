@@ -963,8 +963,8 @@ class GTHRXDetect(LiteXModule):
 
     UG576 only describes this for PCI Express designs. AMD's simulation model also answers with
     PCS_PCIE_EN = FALSE, in P1 only: PHYSTATUS 0.4 us after TXDETECTRX, and 1.2 us after each power
-    state change. If PHYSTATUS never comes, the detection ends after timeout_time with present = 0
-    and timed_out = 1.
+    state change. A ZCU104 with an open connector answers too (absent, 400 of 400 detections). If
+    PHYSTATUS never comes, the detection ends after timeout_time with present = 0 and timed_out = 1.
     """
     def __init__(self, sys_clk_freq, power_time=16e-6, timeout_time=100e-6):
         # sys.
