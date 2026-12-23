@@ -10,6 +10,7 @@ from itertools import product
 
 from migen import *
 from migen.fhdl.specials import Instance
+from migen.fhdl.tools import list_targets
 from migen.genlib.cdc import MultiReg
 from migen.genlib.resetsync import AsyncResetSynchronizer
 
@@ -331,6 +332,16 @@ class TestGTHUSB3SerDes(unittest.TestCase):
         self.assertTrue(any(i is control.rx_elecidle for i in sources))
         self.assertTrue(any(i is control.rx_idle for i in sources))
         self.assertFalse(any(i is serdes.gth.rx_idle for i in sources))
+
+    def test_resets_from_registers(self):
+        # Asynchronous in the IP: a glitch of combinatorial logic would reset the transceiver.
+        dut = GTH4Hard8b10b(Signal(), 125e6, Signal(), _pads("p", "n"), _pads("p", "n"))
+        dut.clock_domains.cd_sys = ClockDomain("sys")
+        fragment  = dut.get_fragment()
+        ip        = _instance(fragment, "gth_usb3_hard8b10b")
+        registers = list_targets(fragment.sync["sys"])
+        for name in ["gtwiz_reset_all_in", "gtwiz_reset_rx_datapath_in"]:
+            self.assertIn(_input(ip, name), registers)
 
     def test_raw_rx(self):
         serdes   = self.make_serdes(with_raw_rx=True)

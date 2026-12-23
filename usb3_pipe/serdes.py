@@ -1140,10 +1140,13 @@ class GTH4Hard8b10b(LiteXModule):
         rx_active_raw  = Signal()
         tx_inactive_sys = Signal(reset=1)
         rx_inactive_sys = Signal(reset=1)
-        self.comb += [
+        self.comb += userclk_reset.eq(~self.gtpowergood)
+        # Registers: the resets of the IP are asynchronous and the enables decode LTSSM state bits. A
+        # glitch of the decoder on a state change (Rx.Detect.Quiet to Rx.Detect.Active) reset the
+        # receiver on hardware: 7.4ms without receiver at each receiver detection.
+        self.sync += [
             reset_all.eq(~self.tx_enable),
             reset_rx_dp.eq(~self.rx_enable),
-            userclk_reset.eq(~self.gtpowergood),
         ]
         # The Wizard already synchronizes its clock-active flags internally.
         # Require two live user-clock edges before accepting each indication.
