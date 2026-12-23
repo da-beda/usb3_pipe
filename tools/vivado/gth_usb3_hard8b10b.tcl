@@ -30,7 +30,7 @@ set optional_ports {drpclk_in drpaddr_in drpdi_in drpen_in drpwe_in drpdo_out dr
   rxpd_in txpd_in rxpolarity_in txpolarity_in loopback_in \
   txdiffctrl_in txprecursor_in txpostcursor_in \
   txelecidle_in txpdelecidlemode_in txdetectrx_in txinhibit_in \
-  rxelecidlemode_in rxcdrhold_in rxoobreset_in rxelecidle_out \
+  rxelecidlemode_in rxcdrhold_in rxpmareset_in rxoobreset_in rxelecidle_out \
   rxcommadeten_in rxmcommaalignen_in rxpcommaalignen_in \
   rxbufstatus_out rxclkcorcnt_out \
   rxcdrlock_out rxresetdone_out txresetdone_out rxrecclkout_out \

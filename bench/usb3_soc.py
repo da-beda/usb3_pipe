@@ -579,10 +579,11 @@ def usb3_analyzer(soc, group="link", csv="analyzer.csv"):
     the SoC: soc.analyzer = usb3_analyzer(soc, ...)."""
     groups = usb3_analyzer_groups(soc.usb3_phy, soc.usb3_serdes,
         serdes_debug = getattr(soc, "usb3_serdes_debug", None))
-    assert group in groups, f"{group} group requires --with-serdes-debug."
+    requires = "--line-detector" if group == "line" else "--with-serdes-debug"
+    assert group in groups, f"{group} group requires {requires}."
     return LiteScopeAnalyzer(groups[group],
         depth        = 4096,
-        clock_domain = "sys",
+        clock_domain = "rx" if group == "line" else "sys",
         register     = True,
         csr_csv      = csv
     )

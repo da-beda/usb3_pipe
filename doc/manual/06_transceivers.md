@@ -82,6 +82,10 @@ as one event in an eight-entry asynchronous FIFO. The transmitter applies all th
 on its own 125 MHz clock. A TX reset flushes the queue. The output stays idle until the
 current mode arrives.
 
+The GTH keeps electrical idle in step with the words, but it does not transmit the first three
+words after it. The wrapper therefore ends electrical idle three words before a burst, and begins
+it right after the burst (`GTHTXControl`). A burst keeps its length on the line.
+
 The wrapper checks each GT Wizard clock-active output on its own user clock before
 reporting it to the system. Two clock edges qualify activation. Loss of the flag clears
 the qualification even if that clock stops. The system combines the synchronized flags
@@ -102,6 +106,43 @@ Ping.LFPS and the link never trained.
 The Artix-7 wrapper can reject such spikes: with `rx_idle_min_burst`, the end of electrical idle
 is reported only after the line has been active for that time. Keep the value at or below 40 ns,
 the shortest LFPS burst. The option is off by default.
+
+**Receive without the OOB detector.** The ZCU104 GTH wrapper can find LFPS and data in the raw
+received words instead (`with_line_detector`, `RXLineDetector`). The receiver samples the line at
+5 Gbps all the time, and each kind of signal leaves its own trace:
+
+- LFPS gives words of 40 equal bits, with a few level changes.
+- 8b/10b data never has more than 5 equal bits in a row.
+- Noise has neither property. The line is idle when it carries neither LFPS nor data.
+
+The detector must see raw words at any time, so the 8b/10b decoding moves to the fabric.
+
+A receiver locked at a wrong rate also gives words without long runs. The detector therefore checks
+the balance of ones and zeros too: 8b/10b data stays within 3 ones for as long as it lasts, while
+skipped or repeated bits move the balance for good.
+
+**Clock recovery without the OOB detector.** The clock recovery must not follow LFPS or noise. It
+can then lock at a wrong rate or give wrong bits, and it stays that way when data arrives. A held
+clock recovery goes back to the reference clock, but it samples new data at a random phase, or
+slides through all phases if the partner runs at another rate. The detector then often finds no
+data. So the clock recovery has to be released to try, but only while data can come: LFPS is not
+seen in that time.
+
+The LTSSM knows when data can come. It sets `rx_align` in the states in which the partner starts to
+send Training Sequences, and clears it in Polling.LFPS, U1 to U3 and Rx.Detect. `RXLineControl`
+works in these steps:
+
+1. It holds the clock recovery and looks for LFPS and data. With `rx_align` cleared, it stays here.
+2. With `rx_align` set and no LFPS for 1 us, it releases the clock recovery for 4 us.
+3. If the detector finds data, the clock recovery stays released until the data ends.
+4. After a release without data, and after the end of data, it resets the receiver from its PMA on
+   (`RXPMARESET`) and ignores the detector for 4 us. Then it starts again at step 1.
+
+The reset stops the `rx` clock for a few microseconds, so `RXLineControl` runs in the `sys` domain.
+`rx_ready` stays set.
+
+The detector has no voltage threshold. USB 3.2 table 6-22 asks a receiver to ignore LFPS below
+100 mV; this one reports it if the receiver amplifies it enough.
 
 ## Clocking {#gt-clocking}
 

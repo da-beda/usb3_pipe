@@ -253,7 +253,7 @@ class GTHBringup(LiteXModule):
 
         # Compliance pattern CP0 (GTHUSB3SerDes with_raw_rx only): checker on the raw RX words, TX
         # generator for a loopback self-test.
-        with_cp0  = hasattr(gt, "rx_raw_data")
+        with_cp0  = hasattr(gt, "rx_raw")
         cp0_tx    = Signal()
         cp0_rx    = Signal()
         cp0_value = Signal(32)

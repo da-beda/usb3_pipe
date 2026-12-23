@@ -394,6 +394,62 @@ class USB3RXErrorsDebug(LiteXModule):
                 csr.status.eq(sync.o),
             ]
 
+# USB3 RX Line Debug --------------------------------------------------------------------------------
+
+class USB3RXLineDebug(LiteXModule):
+    """USB3 RX Line Debug (CSRs, hardware bring-up of a RXLineDetector and its RXLineControl).
+
+    - limit: level changes allowed in a word of LFPS (how close noise comes to LFPS: number of bursts
+      found with a higher limit).
+    - gap_time, listen_time, settle_time: see RXLineControl.
+    - status: lfps [0], data [1], hold [2].
+    - lfps_count, data_count, reset_count: LFPS bursts, starts of data and receiver resets since the
+      last write to clear.
+    """
+    def __init__(self, line_detector, line_control, clock_domain="rx"):
+        self._clear       = CSR() # Clear the counters (write).
+        self._limit       = CSRStorage(6, reset=line_detector.limit.reset.value,
+            description="Level changes allowed in a word (40 bits) of LFPS.")
+        self._gap_time    = CSRStorage(8, reset=line_control.gap_time.reset.value,
+            description="CDR hold before a release (512ns).")
+        self._listen_time = CSRStorage(8, reset=line_control.listen_time.reset.value,
+            description="CDR release without data (512ns).")
+        self._settle_time = CSRStorage(8, reset=line_control.settle_time.reset.value,
+            description="Detector ignored after a receiver reset (512ns).")
+        self._status      = CSRStatus(fields=[
+            CSRField("lfps", size=1, description="Receiving LFPS."),
+            CSRField("data", size=1, description="Receiving 8b/10b data."),
+            CSRField("hold", size=1, description="CDR held."),
+        ])
+
+        # # #
+
+        self.specials += MultiReg(self._limit.storage, line_detector.limit, clock_domain,
+            reset=line_detector.limit.reset.value)
+        self.comb += [
+            getattr(line_control, name).eq(getattr(self, f"_{name}").storage)
+            for name in ["gap_time", "listen_time", "settle_time"]
+        ] + [
+            getattr(self._status.fields, name).eq(getattr(line_control, name))
+            for name in ["lfps", "data", "hold"]
+        ]
+        for name, signal, description in [
+            ("lfps",  line_control.lfps,      "LFPS bursts."),
+            ("data",  line_control.data,      "Starts of data."),
+            ("reset", line_control.pma_reset, "Receiver resets of the line control."),
+        ]:
+            signal_d = Signal()
+            csr      = CSRStatus(32, name=f"{name}_count", description=description)
+            setattr(self, f"_{name}_count", csr)
+            self.sync += [
+                signal_d.eq(signal),
+                If(self._clear.re,
+                    csr.status.eq(0)
+                ).Elif(signal & ~signal_d,
+                    csr.status.eq(csr.status + 1)
+                )
+            ]
+
 # USB3 SerDes Debug --------------------------------------------------------------------------------
 
 class USB3SerDesDebug(LiteXModule):
@@ -410,6 +466,7 @@ class USB3SerDesDebug(LiteXModule):
     - Transceiver DRP access (attributes changes without rebuild, ex: RXCDR_CFG/LPM sweeps; to be
       followed by a SerDes RX re-initialization).
     - RX 8b/10b errors statistics (USB3RXErrorsDebug).
+    - RX LFPS/data detections (USB3RXLineDebug, GTHUSB3SerDes with_line_detector only).
     """
     def __init__(self, serdes, sys_clk_freq, ltssm_state=None):
         self._tx_polarity      = CSRStorage(description="TX polarity.")
@@ -435,8 +492,9 @@ class USB3SerDesDebug(LiteXModule):
             gt.loopback.eq(self._loopback.storage),
         ]
         if hasattr(serdes, "self_test"):
-            self._self_test = CSRStorage(description="Train with the own transmitter: own "
-                "electrical idle and receiver always present (change with the PHY in reset).")
+            self._self_test = CSRStorage(description="Train with the own transmitter: "
+                "receiver always present and, without line detector, own electrical idle (change "
+                "with the PHY in reset).")
             self.comb += serdes.self_test.eq(self._self_test.storage)
 
         # DRP access (selected on the transceiver DRP mux during the accesses, the mux default is
@@ -465,6 +523,10 @@ class USB3SerDesDebug(LiteXModule):
 
         # RX errors.
         self.rx_errors = USB3RXErrorsDebug(gt.decoders, serdes.rx_substitution.checker)
+
+        # RX LFPS/data detections.
+        if hasattr(gt, "line_detector"):
+            self.rx_line = USB3RXLineDebug(gt.line_detector, gt.line_control)
 
 # Gen 2 RX Debug -----------------------------------------------------------------------------------
 
@@ -536,7 +598,8 @@ def gen2_rx_analyzer_signals(rx_datapath):
 
 # USB3 Analyzer Groups -----------------------------------------------------------------------------
 
-USB3_ANALYZER_GROUPS = ["link", "lfps", "ts", "datapath", "phase", "u3", "lanes", "realign"]
+USB3_ANALYZER_GROUPS = ["link", "lfps", "ts", "datapath", "phase", "u3", "lanes", "realign",
+    "line"]
 
 def usb3_analyzer_groups(phy, serdes, serdes_debug=None):
     """LiteScope probes groups of a USB3PHY/USB3SerDes (bench/usb3_analyzer.py), returns a dict
@@ -553,6 +616,8 @@ def usb3_analyzer_groups(phy, serdes, serdes_debug=None):
                  a lane realigned in U0 (narrower than lanes: no TX/destriped words).
     - u3       : LTSSM + U3 exit: LFPS TX/RX, TS1 detection, SerDes RX stream, RX vs TX clocks phase
                  (requires serdes_debug).
+    - line     : raw received words and lfps/data of the RXLineDetector, in the rx clock domain
+                 (GTHUSB3SerDes with_line_detector only).
     """
     pipe  = phy.pipes[0] # Configuration Lane (Lane 0) with 2 lanes.
     ltssm = phy.ltssm
@@ -627,4 +692,8 @@ def usb3_analyzer_groups(phy, serdes, serdes_debug=None):
             serdes_debug.rx_tx_phase,
         ] + [getattr(serdes, name) for name in ["rx_realign", "rx_buferror"]
             if hasattr(serdes, name)]
+    gth = getattr(serdes, "gth", None)
+    if hasattr(gth, "line_detector"):
+        line = gth.line_detector
+        groups["line"] = [line.raw, line.lfps, line.data]
     return groups

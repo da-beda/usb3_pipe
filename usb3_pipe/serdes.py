@@ -17,12 +17,14 @@ from migen.genlib.resetsync import AsyncResetSynchronizer
 from litex.gen import *
 from litex.gen.genlib.misc import WaitTimer
 
-from litex.soc.interconnect import stream
+from litex.soc.cores.code_8b10b import Decoder
+from litex.soc.interconnect     import stream
 
 from liteiclink.serdes.common import DRPInterface, DRPMux
 
 from usb3_pipe.common   import Buffer
 from usb3_pipe.datapath import RXErrorSubstitution, RXErrorMonitor, RXIdleFilter
+from usb3_pipe.datapath import RXLineDetector, RXLineControl
 from usb3_pipe.datapath import TXDatapath, RXDatapath, RXSKPChecker
 
 # USB3 Serializer/Deserializer ---------------------------------------------------------------------
@@ -924,8 +926,13 @@ class GTHTXControl(LiteXModule):
     Both clocks are nominally 125 MHz. LFPS changes level only every few words. Queue
     transitions so a small clock offset cannot accumulate over a long burst. After a
     TX restart discard stale transitions and resend the current mode.
+
+    The GT keeps TXELECIDLE and the words in step (TXPDELECIDLEMODE = 0), but does not transmit the
+    first 3 words after an electrical idle (AMD simulation model). Electrical idle therefore ends lead
+    words before a burst. It begins right after it.
     """
-    def __init__(self):
+    def __init__(self, lead=3):
+        assert lead > 0
         self.ready   = Signal()        # sys
         self.idle    = Signal()        # sys
         self.bypass  = Signal()        # sys
@@ -950,9 +957,15 @@ class GTHTXControl(LiteXModule):
             initial.eq(0),
         )
         self.comb += events.source.ready.eq(1)
-        self.sync.tx += If(events.source.valid,
-            Cat(self.idle_tx, self.raw_tx, self.bit_tx).eq(events.source.mode)
-        )
+
+        # Modes delayed by lead words, except the end of the electrical idle.
+        modes = [Signal(3, reset=0b001) for _ in range(lead + 1)]
+        self.sync.tx += If(events.source.valid, modes[0].eq(events.source.mode))
+        self.sync.tx += [delayed.eq(mode) for mode, delayed in zip(modes, modes[1:])]
+        self.sync.tx += [
+            Cat(self.raw_tx, self.bit_tx).eq(modes[-1][1:]),
+            self.idle_tx.eq(Reduce("AND", [mode[0] for mode in modes])),
+        ]
 
 class GTHRXDetect(LiteXModule):
     """GTHE4 receiver detection sequence (UG576 "TX Receiver Detect Support", USB 3.2 6.11).
@@ -1078,10 +1091,17 @@ class GTH4Hard8b10b(LiteXModule):
     rx_raw_active is rx_raw in the rx clock domain (to be used there: a single synchronizer).
 
     with_rx_detect: receiver detection sequencer (rx_detector, GTHRXDetect).
+
+    with_line_detector: LFPS and data found in the raw words (line_detector, RXLineDetector). The hard
+    decoder is then always off and the words are decoded in the fabric, so that LFPS and data are
+    seen at any time. line_control (RXLineControl) holds the clock recovery without data (RXCDRHOLD:
+    lock to reference) and resets the receiver from its PMA on when it may have followed noise
+    (RXPMARESET: rx_ready stays set, the rx clock stops for a few us). It looks for data when rx_align
+    is set: in all the LTSSM states in which the partner starts to send Training Sequences.
     """
     def __init__(self, sys_clk, sys_clk_freq, refclk, tx_pads, rx_pads,
         ip_name = GTH_HARD8B10B_IP_NAME, with_lfps_ports=False, with_raw_rx=False,
-        with_rx_detect=False):
+        with_rx_detect=False, with_line_detector=False):
         assert sys_clk_freq == 125e6
 
         # SerDes interface (USB3SerDes.add_xcvr_datapath).
@@ -1105,7 +1125,11 @@ class GTH4Hard8b10b(LiteXModule):
         self.tx_produce_pattern = Signal()
         self.tx_pattern = Signal(40)
         self.rx_cdrhold  = Signal()
-        self.decoders = [GTHHard8b10bDecoder(f"gth_decoder{i}") for i in range(4)]
+        if with_line_detector:
+            self.decoders = [ClockDomainsRenamer("rx")(Decoder(lsb_first=True)) for _ in range(4)]
+            self.submodules += self.decoders
+        else:
+            self.decoders = [GTHHard8b10bDecoder(f"gth_decoder{i}") for i in range(4)]
 
         # Clock-active and reset-done handshake flags below are sampled in sys.
         # Other IP outputs are raw and must be synchronized before sys use.
@@ -1228,8 +1252,6 @@ class GTH4Hard8b10b(LiteXModule):
         self.comb += [
             self.sink.ready.eq(1),
             self.source.valid.eq(1),
-            self.source.data.eq(rx_userdata),
-            self.source.ctrl.eq(rxctrl0[:4]),
             # Normal data / LFPS: per-byte 8b10b bypass with all-0/all-1 symbols.
             txdata.eq(Mux(control.raw_tx,
                 Replicate(pat, 32), self.sink.data)),
@@ -1241,11 +1263,25 @@ class GTH4Hard8b10b(LiteXModule):
                 Cat(Replicate(pat, 4), Constant(0, 12)), Constant(0, 16))),
             txbypass.eq(Mux(control.raw_tx, 0x0f, 0)),
         ]
+        # Received symbols: raw (decoder off) or decoded by the hard decoder.
+        if with_raw_rx or with_line_detector:
+            self.rx_raw_data = Signal(40)
+            self.comb += self.rx_raw_data.eq(Cat(*[
+                Cat(rx_userdata[8*i:8*(i+1)], rxctrl0[i], rxctrl1[i]) for i in range(4)]))
         for i, decoder in enumerate(self.decoders):
-            self.comb += [
-                decoder.invalid.eq(rxctrl3[i]),
-                decoder.disparity_error.eq(rxctrl1[i] & ~rxctrl3[i]),
-            ]
+            if with_line_detector:
+                self.comb += [
+                    decoder.input.eq(self.rx_raw_data[10*i:10*(i+1)]),
+                    self.source.data[8*i:8*(i+1)].eq(decoder.d),
+                    self.source.ctrl[i].eq(decoder.k),
+                ]
+            else:
+                self.comb += [
+                    decoder.invalid.eq(rxctrl3[i]),
+                    decoder.disparity_error.eq(rxctrl1[i] & ~rxctrl3[i]),
+                    self.source.data[8*i:8*(i+1)].eq(rx_userdata[8*i:8*(i+1)]),
+                    self.source.ctrl[i].eq(rxctrl0[i]),
+                ]
 
         # GTHE4 LFPS detectors. Their clock domain and pulse width are not documented: each output
         # sets its flag asynchronously, released on sys, so that a short pulse is not missed.
@@ -1269,13 +1305,23 @@ class GTH4Hard8b10b(LiteXModule):
         if with_raw_rx:
             self.rx_raw        = Signal()
             self.rx_raw_active = Signal()
-            self.rx_raw_data   = Signal(40)
             rx_decode = Signal(reset=1)
             self.specials += MultiReg(self.rx_raw, self.rx_raw_active, "rx")
+            self.comb += rx_decode.eq(~self.rx_raw_active)
+
+        # LFPS/data detection. Clock recovery held with the receiver in reset.
+        rx_cdrhold, rx_pmareset = self.rx_cdrhold, 0
+        if with_line_detector:
+            self.line_detector = line_detector = ClockDomainsRenamer("rx")(RXLineDetector())
+            self.line_control  = line_control  = RXLineControl(line_detector.lfps, line_detector.data)
+            rx_decode   = 0
+            rx_cdrhold  = Signal()
+            rx_pmareset = line_control.pma_reset
             self.comb += [
-                rx_decode.eq(~self.rx_raw_active),
-                self.rx_raw_data.eq(Cat(*[Cat(rx_userdata[8*i:8*(i+1)], rxctrl0[i], rxctrl1[i])
-                    for i in range(4)])),
+                line_detector.raw.eq(self.rx_raw_data),
+                line_control.restart.eq(~self.rx_ready),
+                line_control.expect_data.eq(self.rx_align),
+                rx_cdrhold.eq(self.rx_cdrhold | line_control.hold),
             ]
 
         # Receiver detection.
@@ -1329,12 +1375,13 @@ class GTH4Hard8b10b(LiteXModule):
             # Control.
             i_loopback_in                     = self.loopback,
             i_rx8b10ben_in                    = rx_decode,
-            i_rxcdrhold_in                    = self.rx_cdrhold,
+            i_rxcdrhold_in                    = rx_cdrhold,
             i_rxcommadeten_in                 = 1,
             i_rxelecidlemode_in               = 0b00,
             i_rxmcommaalignen_in              = rx_align,
             i_rxoobreset_in                   = 0,
             i_rxpcommaalignen_in              = rx_align,
+            i_rxpmareset_in                   = rx_pmareset,
             i_rxpd_in                         = 0b00,
             i_rxpolarity_in                   = rx_polarity,
             i_rxslide_in                      = 0,
@@ -1348,7 +1395,7 @@ class GTH4Hard8b10b(LiteXModule):
             i_txelecidle_in                   = control.idle_tx,
             i_txinhibit_in                    = tx_inhibit,
             i_txpd_in                         = txpd,
-            i_txpdelecidlemode_in             = 1,
+            i_txpdelecidlemode_in             = 0, # TXELECIDLE/TXPD in step with the words.
             i_txpolarity_in                   = tx_polarity,
             i_txpostcursor_in                 = 0,
             i_txprecursor_in                  = 0,
@@ -1374,7 +1421,8 @@ class GTHSelfTest(LiteXModule):
     """Link training without a partner (GTHUSB3SerDes with_self_test).
 
     With enable set, the own transmit electrical idle replaces the one of the idle detector and each
-    receiver detection finds a receiver at once. Without, both pass (rx_idle 3 cycles later).
+    receiver detection finds a receiver at once. Without, both pass (rx_idle 3 cycles later). The
+    electrical idle part is not used with the line detector, which receives the own LFPS.
     """
     def __init__(self, detector=None):
         self.enable      = Signal()        # i: Change it only with the PHY in reset.
@@ -1411,11 +1459,16 @@ class GTHUSB3SerDes(USB3SerDes):
     with_self_test: link training without a partner. With self_test set, rx_idle follows the own
     tx_idle and the receiver detection always finds a receiver: the LTSSM then trains with its own
     transmitter, with the data looped in the transceiver (gth.loopback, a near-end loopback carries
-    no LFPS) or on the board. The idle detector and the receiver detection are not tested.
+    no LFPS for the idle detector) or on the board. The idle detector and the receiver detection are
+    not tested.
+
+    with_line_detector: LFPS and data found in the raw received words (RXLineDetector) instead of the
+    idle detector of the transceiver: a loopback then also carries the LFPS, and the self test only
+    replaces the receiver detection.
     """
     def __init__(self, platform, sys_clk, sys_clk_freq, refclk_pads, refclk_freq,
         tx_pads, rx_pads, ip_name=GTH_HARD8B10B_IP_NAME, with_lfps_ports=False, with_raw_rx=False,
-        with_rx_detect=False, with_self_test=False):
+        with_rx_detect=False, with_self_test=False, with_line_detector=False):
         USB3SerDes.__init__(self)
         assert sys_clk_freq == 125e6
         assert refclk_freq in (125e6, 156.25e6)
@@ -1426,17 +1479,18 @@ class GTHUSB3SerDes(USB3SerDes):
         refclk = self.get_refclk(refclk_pads, buffer="IBUFDS_GTE4")
         gth = GTH4Hard8b10b(sys_clk, sys_clk_freq, refclk, tx_pads, rx_pads, ip_name=ip_name,
             with_lfps_ports=with_lfps_ports, with_raw_rx=with_raw_rx,
-            with_rx_detect=with_rx_detect)
-        rx_idle  = gth.rx_idle
+            with_rx_detect=with_rx_detect, with_line_detector=with_line_detector)
+        rx_idle  = gth.line_control.idle if with_line_detector else gth.rx_idle
         detector = gth.rx_detector if with_rx_detect else None
         if with_self_test:
             self.self_test_control = control = GTHSelfTest(detector)
             self.self_test = control.enable
-            self.comb += [
-                control.tx_idle.eq(self.tx_idle),
-                control.rx_elecidle.eq(gth.rx_idle),
-            ]
-            rx_idle = control.rx_idle
+            if not with_line_detector:
+                self.comb += [
+                    control.tx_idle.eq(self.tx_idle),
+                    control.rx_elecidle.eq(gth.rx_idle),
+                ]
+                rx_idle = control.rx_idle
             if with_rx_detect:
                 detector = control
         if with_rx_detect:

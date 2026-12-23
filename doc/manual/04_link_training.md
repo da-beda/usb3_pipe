@@ -270,23 +270,27 @@ The GTH wrapper can train the link with its own transmitter, to test the PHY on 
 nothing connected. With `with_self_test=True`, `GTHUSB3SerDes` has a `self_test` input: when set,
 `rx_idle` follows the transmitter's own electrical idle, so the LTSSM receives the LFPS it sends,
 and each receiver detection finds a receiver at once. The data goes through the near-end PMA
-loopback of the transceiver, which carries no LFPS. The analog idle detector, the receiver detection
-and the cable are therefore not tested.
+loopback of the transceiver, which carries no LFPS for the analog idle detector. This detector, the
+receiver detection and the cable are therefore not tested.
 
-`bench/zcu104.py --self-test` adds it as a register, and `bench/gth_self_test.py` runs these checks.
-On a ZCU104 with nothing connected (Vivado 2025.2), all of them passed on 22 December 2026:
+With `with_line_detector=True` ([Electrical idle and LFPS](#gt-lfps)), the loopback carries the LFPS
+too: the LTSSM then receives its own bursts through the transceiver, and only the receiver detection
+is replaced.
+
+`bench/zcu104.py --self-test --line-detector` adds both, and `bench/gth_self_test.py` runs these
+checks. All of them pass on a ZCU104 with nothing connected:
 
 | Command | Check | Result |
 |---|---|---|
 | `train` | PHY reset to U0 through every Polling state | 100 of 100, 4.4 ms each |
 | `hold` | U0 without Recovery or receive error | 10 minutes |
 | `recover` | Recovery on request and back to U0 | 100 of 100, about 3 us each |
-| `rx-reset` | Receiver reset in U0 | 20 of 20, back in U0 after 204 ms |
-| `open` | Self test off | Stays in Rx.Detect |
+| `rx-reset` | Receiver reset in U0, then Recovery | 100 of 100 back in U0 |
+| `open` | Self test off | 10 minutes in Rx.Detect with the transceiver ready, no LFPS and no data found |
+| `crosstalk` | Transmits LFPS, then CP0, without loopback | 10 of 10, no LFPS and no data found |
 
-The image has no Link Layer, so a register asks for the Recovery. After a receiver reset in U0, no
-COM aligns the receiver again. The LTSSM takes its errors for a Warm Reset after 25 ms, stays there
-for 200 ms and trains again. With a Link Layer, the missing link commands start a Recovery first.
+The image has no Link Layer, so a register asks for the Recovery. A receiver reset in U0 needs one:
+no COM aligns the receiver again there. With a Link Layer, the missing link commands start it.
 
 ### Loopback and Compliance {#lt-test-modes}
 

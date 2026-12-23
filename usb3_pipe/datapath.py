@@ -473,6 +473,260 @@ class RXIdleFilter(LiteXModule):
         ]
         self.comb += self.idle.eq((idle_count == idle_cycles) | ~burst)
 
+# RX Line Detector ---------------------------------------------------------------------------------
+
+class RXLineDetector(LiteXModule):
+    """RX Line Detector
+
+    Finds LFPS and 8b/10b data in the raw 40-bit words of the transceiver (raw, first received bit in
+    bit 0, one word per 8ns at 5Gbps), for transceivers without a usable electrical idle detector. The
+    receiver samples noise in electrical idle: idle is what is neither LFPS nor data.
+
+    - lfps: LFPS (10-50MHz, Table 6-29) is seen as words of equal bits with few level changes: START
+      words in a row with at most `limit` level changes each. The majority level of the words must
+      change twice among them and may not stay longer than SPAN words. lfps ends as late as it starts:
+      the length of a burst is kept.
+    - data: LOCK good words in a row. LOSS bad words end it, unless CLEAR good words in a row lie in
+      between. A word is bad when it completes RUN equal bits (8b/10b data has at most 5), or when the
+      running balance of ones and zeros leaves its band: from word to word, the balance of 8b/10b data
+      varies by up to BAND ones, for as long as it lasts. A receiver locked at a wrong rate skips or
+      repeats bits, each of which moves the balance for good. So does a bit error, but data stays with
+      one in 10000 bits.
+
+    There is no voltage threshold: LFPS below the 100mV of Table 6-22 is also reported when the
+    receiver amplifies it enough.
+    """
+    START, SPAN       = 6, 8
+    RUN, BAND         = 6, 3
+    LOCK, LOSS, CLEAR = 128, 8, 64
+    def __init__(self):
+        self.raw   = Signal(40)         # i
+        self.limit = Signal(6, reset=4) # i: Level changes allowed in a word of LFPS.
+        self.lfps  = Signal()           # o
+        self.data  = Signal()           # o
+
+        # # #
+
+        # Words Measurements (3 register stages) ---------------------------------------------------
+        def count(bits):
+            """Ones in groups of 5 bits."""
+            groups = [Signal(3) for _ in range(len(bits)//5)]
+            self.sync += [group.eq(Reduce("ADD", [bits[5*i + j] for j in range(5)]))
+                for i, group in enumerate(groups)]
+            return Reduce("ADD", groups)
+
+        tail       = Signal(self.RUN - 1) # Last bits of the previous word.
+        bits       = Cat(tail, self.raw)
+        changes    = Signal(40 + self.RUN - 2, reset=2**(40 + self.RUN - 2) - 1)
+        runs       = Signal(40)
+        ones       = Signal(6)
+        balance    = Signal(max=self.BAND + 1) # Ones above the lowest balance.
+        moved      = Signal((7, True))
+        busy       = Signal() # Too many level changes for LFPS.
+        high       = Signal() # Majority level of the word.
+        low        = Signal()
+        long       = Signal() # RUN equal bits.
+        unbalanced = Signal()
+        self.comb += moved.eq(balance + ones - 20)
+        self.sync += [
+            tail.eq(self.raw[-len(tail):]),
+            changes.eq(bits[1:] ^ bits[:-1]),
+            runs.eq(Cat(*[changes[i:i + self.RUN - 1] == 0 for i in range(40)])),
+            ones.eq(count(self.raw)),
+            busy.eq(count(changes[-40:]) > self.limit),
+            high.eq(ones > 20),
+            low.eq(ones < 20),
+            long.eq(runs != 0),
+            unbalanced.eq((moved < 0) | (moved > self.BAND)),
+            If(moved < 0,
+                balance.eq(0)
+            ).Elif(moved > self.BAND,
+                balance.eq(self.BAND)
+            ).Else(
+                balance.eq(moved)
+            )
+        ]
+
+        # LFPS -------------------------------------------------------------------------------------
+        level      = Signal()
+        flip       = Signal()
+        age        = Signal(max=self.SPAN  + 2) # Words since the last change of the majority level.
+        age_next   = Signal(max=self.SPAN  + 2)
+        slow       = Signal(max=self.START + 1) # LFPS words in a row (saturated).
+        slow_next  = Signal(max=self.START + 1)
+        flips      = Signal(2)                  # Majority level changes among them (2 and more: 2).
+        flips_next = Signal(2)
+        keep       = Signal(max=self.START + 1)
+        self.comb += [
+            flip.eq(Mux(level, low, high)),
+            If(flip,
+                age_next.eq(0)
+            ).Elif(age > self.SPAN,
+                age_next.eq(age)
+            ).Else(
+                age_next.eq(age + 1)
+            ),
+            If(~busy & (age_next <= self.SPAN),
+                slow_next.eq(Mux(slow == self.START, slow, slow + 1)),
+                flips_next.eq(Mux(flips[1], flips, flips + flip)),
+            )
+        ]
+        self.sync += [
+            level.eq(level ^ flip),
+            age.eq(age_next),
+            slow.eq(slow_next),
+            flips.eq(flips_next),
+            If((slow_next == self.START) & flips_next[1],
+                self.lfps.eq(1),
+                keep.eq(self.START),
+            ).Else(
+                self.lfps.eq(keep > 1),
+                If(keep != 0, keep.eq(keep - 1)),
+            )
+        ]
+
+        # Data -------------------------------------------------------------------------------------
+        good = Signal(max=self.LOCK  + 1) # Good words in a row (saturated).
+        calm = Signal(max=self.CLEAR + 1) # Good words in a row (saturated).
+        bad  = Signal(max=self.LOSS)      # Bad words.
+        self.sync += [
+            If(long | unbalanced,
+                good.eq(0),
+                calm.eq(0),
+                bad.eq(bad + 1),
+                If(bad == (self.LOSS - 1),
+                    bad.eq(0),
+                    self.data.eq(0),
+                )
+            ).Else(
+                If(calm != self.CLEAR,
+                    calm.eq(calm + 1),
+                    If(calm == (self.CLEAR - 1),
+                        bad.eq(0)
+                    )
+                ),
+                If(good != self.LOCK,
+                    good.eq(good + 1),
+                    If(good == (self.LOCK - 1),
+                        self.data.eq(1)
+                    )
+                )
+            )
+        ]
+
+# RX Line Control ----------------------------------------------------------------------------------
+
+class RXLineControl(LiteXModule):
+    """RX Line Control
+
+    Controls the clock recovery (CDR) of the transceiver with the lfps/data of a RXLineDetector (of
+    another clock domain), and reports them once the receiver can be trusted.
+
+    The CDR must not follow LFPS nor noise. Held, it stays at the rate of the reference clock. It then
+    samples the data of a partner at a random phase, or slides through all phases (SSC), and the data
+    is often not found: the CDR has to be released to try.
+
+    - LFPS and data are looked for with the CDR held. LFPS is not seen while the CDR is released, nor
+      just after: it is only released when the LTSSM expects data (expect_data), after gap_time
+      without LFPS and for listen_time.
+    - With data, the CDR stays released until the data ends.
+    - A receiver that followed noise does not recover by itself: its CDR stays at a wrong rate or its
+      bits stay wrong, also with the CDR held. A release without data and the end of data are therefore
+      followed by a reset of the receiver from its PMA on (RXPMARESET in sequential mode, UG576). It
+      stops the rx clock for a few us. The detector is not trusted until settle_time after it.
+
+    To be used in a clock domain that does not come from the receiver.
+    """
+    RESET, UNIT = 32, 64
+    def __init__(self, line_lfps, line_data):
+        self.restart     = Signal()           # i: Receiver in reset.
+        self.expect_data = Signal()           # i: The partner may send data.
+        self.gap_time    = Signal(8, reset=2) # i: CDR hold before a release (UNIT cycles: 512ns).
+        self.listen_time = Signal(8, reset=8) # i: CDR release without data (UNIT cycles).
+        self.settle_time = Signal(8, reset=8) # i: Detector ignored after a reset (UNIT cycles).
+        self.lfps        = Signal()           # o
+        self.data        = Signal()           # o
+        self.idle        = Signal(reset=1)    # o: Neither LFPS nor data (1 cycle later).
+        self.hold        = Signal(reset=1)    # o: Hold the CDR.
+        self.pma_reset   = Signal()           # o
+
+        # # #
+
+        lfps = Signal()
+        data = Signal()
+        self.specials += [
+            MultiReg(line_lfps, lfps),
+            MultiReg(line_data, data),
+        ]
+        self.sync += self.idle.eq(~(self.lfps | self.data))
+
+        load = Signal()
+        time = Signal(max=256*self.UNIT)
+        left = Signal(max=256*self.UNIT) # Cycles left in the state.
+        self.fsm = fsm = ResetInserter()(FSM(reset_state="START"))
+        self.comb += fsm.reset.eq(self.restart)
+        self.sync += [
+            If(self.restart,
+                left.eq(0)
+            ).Elif(load,
+                left.eq(time)
+            ).Elif(left != 0,
+                left.eq(left - 1)
+            ),
+            # Registers: they drive asynchronous inputs of the transceiver.
+            self.hold.eq(~(fsm.ongoing("LISTEN") | fsm.ongoing("FOLLOW")) | self.restart),
+            self.pma_reset.eq(fsm.ongoing("RESET") & ~self.restart),
+        ]
+        fsm.act("START",
+            load.eq(1),
+            time.eq(self.settle_time*self.UNIT),
+            NextState("SETTLE")
+        )
+        fsm.act("SETTLE",
+            If(left == 0,
+                load.eq(1),
+                time.eq(self.gap_time*self.UNIT),
+                NextState("WATCH")
+            )
+        )
+        fsm.act("WATCH",
+            self.lfps.eq(lfps),
+            If(data,
+                NextState("FOLLOW")
+            ).Elif(lfps,
+                load.eq(1),
+                time.eq(self.gap_time*self.UNIT),
+            ).Elif((left == 0) & self.expect_data,
+                load.eq(1),
+                time.eq(self.listen_time*self.UNIT),
+                NextState("LISTEN")
+            )
+        )
+        fsm.act("FOLLOW",
+            self.data.eq(1),
+            If(~data,
+                load.eq(1),
+                time.eq(self.RESET),
+                NextState("RESET")
+            )
+        )
+        fsm.act("LISTEN",
+            If(data,
+                NextState("FOLLOW")
+            ).Elif((left == 0) | ~self.expect_data,
+                load.eq(1),
+                time.eq(self.RESET),
+                NextState("RESET")
+            )
+        )
+        fsm.act("RESET",
+            If(left == 0,
+                load.eq(1),
+                time.eq(self.settle_time*self.UNIT),
+                NextState("SETTLE")
+            )
+        )
+
 # TX SKP Inserter (6.4.3) --------------------------------------------------------------------------
 
 # 2 SKP Ordered Sets every 176 words (704 symbols): average of 1 SKP Ordered Set every 354 symbols

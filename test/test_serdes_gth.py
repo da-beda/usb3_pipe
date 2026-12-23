@@ -4,6 +4,7 @@
 # Copyright (c) 2026 Florent Kermarrec <florent@enjoy-digital.fr>
 # SPDX-License-Identifier: BSD-2-Clause
 
+import random
 import unittest
 
 from itertools import product
@@ -19,6 +20,7 @@ from litex.gen import LiteXModule
 from litex.gen.sim import run_simulation
 from litex.soc.interconnect import stream
 
+from usb3_pipe.coding   import encode_8b10b
 from usb3_pipe.common   import K
 from usb3_pipe.datapath import RXErrorSubstitution
 from usb3_pipe        import GTHUSB3SerDes, USB3PHY
@@ -62,7 +64,7 @@ class TestGTHTXControl(unittest.TestCase):
                 yield control.level.eq(level)
                 for _ in range(length):
                     yield
-            for _ in range(24):
+            for _ in range(28):
                 yield
 
         @passive
@@ -92,11 +94,25 @@ class TestGTHTXControl(unittest.TestCase):
             with self.subTest(clock=clock):
                 runs = [(mode, len(list(words))) for mode, words in
                         groupby(self.simulate(clock, commands))]
-                expected = [idle] + burst + [idle, low, high, data]
+                # Electrical idle ends 3 words before the bursts (lead) and begins with their end.
+                lead     = data
+                expected = [idle, lead] + burst + [idle, lead, low, high, data]
                 self.assertEqual([mode for mode, _ in runs], expected)
+                self.assertEqual([n for _, n in runs][1], 3)
+                self.assertEqual([n for _, n in runs][len(burst) + 3], 3)
                 # Same-rate clocks keep 3 words per half-period at any fixed phase.
                 if clock[0] == 100:
                     self.assertTrue(all(n == 3 for mode, n in runs if mode[1]))
+
+    def test_short_idle_is_dropped(self):
+        # No room to start the transmitter again within an electrical idle shorter than lead.
+        idle, low, high = (1, 0, 0), (0, 1, 0), (0, 1, 1)
+        commands = [(low, 20, False), (idle, 2, False), (high, 20, False), (idle, 8, False),
+                    (low, 8, False)]
+        waveform = self.simulate((100, 25), commands)
+        start    = next(i for i, mode in enumerate(waveform) if not mode[0])
+        idles    = [mode[0] for mode in waveform[start:]]
+        self.assertEqual(sum(idles), 8 - 3)
 
     def test_restart_during_lfps(self):
         from itertools import groupby
@@ -108,7 +124,8 @@ class TestGTHTXControl(unittest.TestCase):
         commands = [(low, 14, False), (high, 1, False), (low, 12, True),
                     (low, 15, False), (data, 16, False)]
         waveform = self.simulate((100, 25), commands)
-        self.assertEqual([mode for mode, _ in groupby(waveform)], [idle, low, idle, low, data])
+        self.assertEqual([mode for mode, _ in groupby(waveform)],
+            [idle, data, low, idle, data, low, data])
 
     def test_idle_lfps_data_at_wizard_inputs(self):
         # Exercise the actual wrapper up to the hard IP pins. Model only the
@@ -158,7 +175,9 @@ class TestGTHTXControl(unittest.TestCase):
         high = (0, 15, 0xffffffff, 15, 15, 0)
         low  = (0, 15, 0, 0, 0, 0)
         data = (0, 0, 0x76543210, 0, 0, 5)
-        first = next(i for i, word in enumerate(observed) if not word[0])
+        first = next(i for i, word in enumerate(observed) if word[1])
+        # The GT does not transmit the first 3 words after an electrical idle.
+        self.assertEqual([word[0] for word in observed[first-4:first]], [1, 0, 0, 0])
         self.assertGreaterEqual(first, 24)
         self.assertEqual(observed[first:first+12], ([high]*3 + [low]*3)*2)
         self.assertEqual(set(observed[first+12:]), {data})
@@ -333,6 +352,21 @@ class TestGTHUSB3SerDes(unittest.TestCase):
         self.assertTrue(any(i is control.rx_idle for i in sources))
         self.assertFalse(any(i is serdes.gth.rx_idle for i in sources))
 
+    def test_line_detector(self):
+        # Off by default. With it: hard decoder off, raw words to the detector and to the fabric
+        # decoders, LFPS and data as end of rx_idle.
+        self.assertFalse(hasattr(self.make_serdes().gth, "line_detector"))
+        serdes   = self.make_serdes(with_rx_detect=True, with_self_test=True, with_line_detector=True)
+        fragment = serdes.get_fragment()
+        ip       = _instance(fragment, "gth_usb3_hard8b10b")
+        gth      = serdes.gth
+        self.assertEqual(_input(ip, "rx8b10ben_in").value, 0)
+        sources = [s.i for s in fragment.specials if isinstance(s, MultiReg)]
+        self.assertTrue(any(i is gth.line_control.idle for i in sources))
+        self.assertIs(_input(ip, "rxpmareset_in"), gth.line_control.pma_reset)
+        self.assertFalse(any(i is gth.rx_idle for i in sources))
+        self.assertIsNotNone(serdes.rx_substitution.checker)
+
     def test_resets_from_registers(self):
         # Asynchronous in the IP: a glitch of combinatorial logic would reset the transceiver.
         dut = GTH4Hard8b10b(Signal(), 125e6, Signal(), _pads("p", "n"), _pads("p", "n"))
@@ -342,6 +376,87 @@ class TestGTHUSB3SerDes(unittest.TestCase):
         registers = list_targets(fragment.sync["sys"])
         for name in ["gtwiz_reset_all_in", "gtwiz_reset_rx_datapath_in"]:
             self.assertIn(_input(ip, name), registers)
+
+    def test_line_detector_align(self):
+        # The clock recovery is only released for data that the LTSSM expects (rx_align).
+        dut = GTH4Hard8b10b(Signal(), 125e6, Signal(), _pads("p", "n"), _pads("p", "n"),
+            with_line_detector=True)
+        dut.clock_domains.cd_sys = ClockDomain("sys")
+        fragment = dut.get_fragment()
+        ip       = _instance(fragment, "gth_usb3_hard8b10b")
+        fragment.specials.remove(ip)
+        outputs  = {i.name: i.expr for i in ip.items if isinstance(i, Instance.Output)}
+        hold     = _input(ip, "rxcdrhold_in")
+        holds    = {0: [], 1: []}
+        def drive():
+            for name in ["gtwiz_userclk_rx_active_out", "gtwiz_reset_rx_done_out"]:
+                yield outputs[name].eq(1)
+            for align in [0, 1]:
+                yield dut.rx_align.eq(align)
+                for _ in range(1500):
+                    yield
+                    holds[align].append((yield hold))
+        uid    = dut.tx_control.events.duid
+        clocks = {name: 100 for name in ["sys", "rx", "rx_status", "tx", "tx_status", f"from{uid}",
+            f"to{uid}"]}
+        run_simulation(fragment, {"sys": drive()}, clocks=clocks)
+        self.assertTrue(all(holds[0]))
+        self.assertFalse(all(holds[1]))
+
+    def test_line_detector_words(self):
+        # Words of the IP to the outputs: symbols decoded in the fabric, idle, clock recovery hold and
+        # receiver reset.
+        dut = GTH4Hard8b10b(Signal(), 125e6, Signal(), _pads("p", "n"), _pads("p", "n"),
+            with_line_detector=True)
+        dut.clock_domains.cd_sys = ClockDomain("sys")
+        fragment = dut.get_fragment()
+        ip       = _instance(fragment, "gth_usb3_hard8b10b")
+        fragment.specials.remove(ip)
+        outputs  = {i.name: i.expr for i in ip.items if isinstance(i, Instance.Output)}
+        hold     = _input(ip, "rxcdrhold_in")
+        reset    = _input(ip, "rxpmareset_in")
+
+        prng = random.Random(1)
+        symbols, words, rd = [], [], 0
+        for n in range(800):
+            word = 0
+            for lane in range(4):
+                k        = int(n % 16 == 0)
+                byte     = K(28, 5) if k else prng.randrange(256)
+                code, rd = encode_8b10b(byte, k, rd)
+                code     = sum(((code >> (9 - i)) & 1) << i for i in range(10)) # a first.
+                word    |= code << (10*lane)
+                symbols.append((byte, k))
+            words.append(word)
+
+        received, holds, idles, resets = [], [], [], []
+        def drive():
+            for name in ["gtwiz_userclk_rx_active_out", "gtwiz_reset_rx_done_out"]:
+                yield outputs[name].eq(1)
+            for word in [0]*20 + words + [0]*40:
+                for name, shift, width in [("gtwiz_userdata_rx_out", 0, 8), ("rxctrl0_out", 8, 1),
+                    ("rxctrl1_out", 9, 1)]:
+                    yield outputs[name].eq(sum(
+                        ((word >> (10*i + shift)) & (2**width - 1)) << (width*i) for i in range(4)))
+                yield
+                data, ctrl = (yield dut.source.data), (yield dut.source.ctrl)
+                received.extend(((data >> 8*i) & 0xff, (ctrl >> i) & 1) for i in range(4))
+                holds.append((yield hold))
+                idles.append((yield dut.line_control.idle))
+                resets.append((yield reset))
+
+        uid    = dut.tx_control.events.duid
+        clocks = {name: 100 for name in ["sys", "rx", "rx_status", "tx", "tx_status", f"from{uid}",
+            f"to{uid}"]}
+        run_simulation(fragment, {"rx": drive()}, clocks=clocks)
+        start = next(i for i in range(len(received)) if received[i:i+8] == symbols[:8])
+        self.assertEqual(received[start:start+len(symbols)], symbols)
+        for flags in [holds, idles]:
+            self.assertEqual(flags[:512],    [1]*512) # Settle time after the receiver reset.
+            self.assertEqual(flags[550:820], [0]*270)
+            self.assertEqual(flags[-5:],     [1]*5)
+        self.assertFalse(any(resets[:820]))
+        self.assertTrue(resets[-1])
 
     def test_raw_rx(self):
         serdes   = self.make_serdes(with_raw_rx=True)
@@ -378,7 +493,7 @@ class TestGTHUSB3SerDes(unittest.TestCase):
         self.assertEqual(_input(ip, "rxslide_in").value, 0)
         self.assertEqual(_input(ip, "rxpd_in").value, 0b00)
         self.assertEqual(_input(ip, "txpd_in").value, 0b00)
-        self.assertEqual(_input(ip, "txpdelecidlemode_in").value, 1)
+        self.assertEqual(_input(ip, "txpdelecidlemode_in").value, 0) # In step with the words.
         self.assertEqual(_input(ip, "txdiffctrl_in").value, 0b11000)
         self.assertEqual(_input(ip, "txdetectrx_in").value, 0)
         self.assertIs(_input(ip, "txelecidle_in"), serdes.gth.tx_control.idle_tx)
